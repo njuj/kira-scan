@@ -81,7 +81,7 @@ class ScannerTest(TempDir, unittest.TestCase):
 
     def test_embedded_executable(self):
         stub = b"This program cannot be run in DOS mode"
-        res = scan_file(self.write("doc.bin", b"junk" * 10 + stub + b"more"), RULES)
+        res = scan_file(self.write("doc.bin", b"junk" * 10 + stub + b".\r\r\n$" + bytes(8) + b"more"), RULES)
         self.assertIn("Embedded executable", {f.title for f in res.findings})
 
     def test_compressed_formats_skip_entropy(self):

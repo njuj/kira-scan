@@ -10,12 +10,22 @@ import time
 from pathlib import Path
 
 from . import __version__, virustotal, yara
-from .report import Style, enable_windows_ansi, glyphs_for, render_text, use_color
+from .report import Style, clean, enable_windows_ansi, glyphs_for, render_text, use_color
 from .rules import RuleError, load_builtin, load_path
 from .scanner import EXTERNALS, Finding, ScanResult, scan_file
 
 EXIT = {"clean": 0, "low": 0, "suspicious": 1, "malicious": 2}
 EXIT_ERROR = 3
+SCHEMA_VERSION = 2   # 2: per-result "limits"; every field of 1 is unchanged
+
+
+def _at_least(kind, low, inclusive=False):
+    def parse(text):
+        value = kind(text)
+        if value < low or (value == low and not inclusive):
+            raise argparse.ArgumentTypeError(f"must be {'at least' if inclusive else 'greater than'} {low}, not {text}")
+        return value
+    return parse
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -32,7 +42,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--json", action="store_true", help="machine-readable output")
     ap.add_argument("-v", "--verbose", action="store_true", help="show hashes, PE sections and extracted IOCs")
     ap.add_argument("--vt", action="store_true", help="look up SHA-256 on VirusTotal (needs VT_API_KEY)")
-    ap.add_argument("--max-size", type=int, default=32, metavar="MB", help="bytes analysed per file (default: 32)")
+    ap.add_argument("--max-size", type=_at_least(int, 0), default=32, metavar="MB", help="bytes analysed per file (default: 32)")
+    ap.add_argument("--timeout", type=_at_least(float, 0, inclusive=True), default=300, metavar="SECONDS",
+                    help="time for the YARA rules on one file (default: 300, 0 = no limit); "
+                         "rules left when it runs out are listed as a limit")
     ap.add_argument("--no-color", action="store_true", help="disable ANSI colours")
     ap.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     return ap
@@ -41,11 +54,14 @@ def build_parser() -> argparse.ArgumentParser:
 def iter_files(paths: list[Path], recursive: bool):
     for p in paths:
         if p.is_dir():
-            yield from sorted(f for f in (p.rglob("*") if recursive else p.iterdir()) if f.is_file())
+            # links inside a folder are skipped: scanning a tree must not read (and report on) files outside it
+            yield from sorted(f for f in (p.rglob("*") if recursive else p.iterdir()) if f.is_file() and not f.is_symlink())
         elif p.is_file():
             yield p
+        elif p.exists():
+            print(f"kira-scan: not a regular file (device, FIFO or socket), skipped: {clean(p)}", file=sys.stderr)
         else:
-            print(f"kira-scan: no such file or directory: {p}", file=sys.stderr)
+            print(f"kira-scan: no such file or directory: {clean(p)}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -55,14 +71,14 @@ def main(argv: list[str] | None = None) -> int:
         for p in args.rules:
             rules += load_path(p)
     except (RuleError, OSError) as e:
-        print(f"kira-scan: {e}", file=sys.stderr)
+        print(f"kira-scan: {clean(e)}", file=sys.stderr)
         return EXIT_ERROR
 
     yara_rules = None
     if args.yara:
         missing = [p for p in args.yara if not p.exists()]
         if missing:
-            print(f"kira-scan: no such YARA rule file or directory: {missing[0]}", file=sys.stderr)
+            print(f"kira-scan: no such YARA rule file or directory: {clean(missing[0])}", file=sys.stderr)
             return EXIT_ERROR
         defaults = {k: "" for k in EXTERNALS}
         yara_rules = yara.load_rules(args.yara, defaults)
@@ -79,9 +95,10 @@ def main(argv: list[str] | None = None) -> int:
     results = []
     for path in iter_files(args.paths, args.recursive):
         try:
-            res = scan_file(path, rules, max_bytes=args.max_size << 20, yara_rules=yara_rules)
+            res = scan_file(path, rules, max_bytes=args.max_size << 20, yara_rules=yara_rules,
+                            yara_timeout=args.timeout if args.timeout > 0 else None)
         except OSError as e:
-            print(f"kira-scan: {path}: {e.strerror}", file=sys.stderr)
+            print(f"kira-scan: {clean(path)}: {e.strerror}", file=sys.stderr)
             continue
         if args.vt:
             _add_virustotal(res, vt_key)
@@ -89,7 +106,8 @@ def main(argv: list[str] | None = None) -> int:
     elapsed = time.perf_counter() - start
 
     if args.json:
-        print(json.dumps({"version": __version__, "results": [r.to_dict() for r in results]}, indent=2))
+        print(json.dumps({"version": __version__, "schema_version": SCHEMA_VERSION,
+                          "results": [r.to_dict() for r in results]}, indent=2))
     else:
         enable_windows_ansi()
         if hasattr(sys.stdout, "reconfigure"):
@@ -110,14 +128,14 @@ def _report_yara_load(rs: "yara.RuleSet", verbose: bool) -> None:
     print(line, file=sys.stderr)
     if verbose:
         for source, rule, reason in rs.skipped:
-            print(f"  skipped {Path(source).name}{':' + rule if rule else ''}: {reason}", file=sys.stderr)
+            print(clean(f"  skipped {Path(source).name}{':' + rule if rule else ''}: {reason}"), file=sys.stderr)
 
 
 def _add_virustotal(res: ScanResult, api_key: str) -> None:
     try:
         vt = virustotal.lookup(res.hashes["sha256"], api_key)
     except virustotal.VTError as e:
-        print(f"kira-scan: VirusTotal lookup failed for {res.path}: {e}", file=sys.stderr)
+        print(f"kira-scan: VirusTotal lookup failed for {clean(res.path)}: {clean(e)}", file=sys.stderr)
         return
     res.virustotal = vt
     if vt and vt["malicious"] >= 3:

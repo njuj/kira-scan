@@ -14,14 +14,17 @@ another module, ``include``) is *skipped with the reason*, never evaluated wrong
 from __future__ import annotations
 
 import base64
+import bisect
 import hashlib
 import math
 import re
 import struct
+import time
 import zlib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .entropy import ByteCounts
 from .pe import parse_pe
 
 
@@ -42,9 +45,15 @@ class _Undefined:
 
 UNDEF = _Undefined()
 MAX_MATCHES = 10_000
-GRAM_LIMIT = 64 << 20
+CHAIN_MATCHES = 100_000   # matches kept per piece of a hex string split at a long jump
+GRAM_LIMIT = 4 << 20      # the 4-gram index costs ~70 bytes per distinct gram (up to ~290 MB here): bigger files are searched directly
+SCAN_LIMIT = 4096         # YARA's YR_RE_SCAN_LIMIT: no regex match is longer, so repeats are bounded there too
+CHAIN_GAP = 200           # YARA's YR_STRING_CHAINING_THRESHOLD: a longer hex jump splits the string in pieces
 # shortcut: catches the classic catastrophic shapes like (a+)+ or (\w*\s?)*; YARA's own engine needs no such guard
 NESTED_REPEAT = re.compile(r"\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)[+*{]")
+# an unbounded repeat inside a repeat: for regexes this engine did not refuse before (kira-scan's JSON rules)
+UNBOUNDED_NESTED = re.compile(r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d*,\})(?:[^()\\]|\\.)*\)[+*{]")
+ALT_REPEAT = re.compile(r"\(((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*)\)[+*{]")
 STR_MODS = {"nocase", "wide", "ascii", "fullword", "private", "xor", "base64", "base64wide"}
 
 
@@ -148,9 +157,14 @@ class _Src:
 
 # ── strings ───────────────────────────────────────────────────────────────────
 
-def _hex_to_regex(body: str) -> tuple[bytes, bytes]:
-    """A YARA hex string as a bytes regex, plus its longest fixed run (a cheap pre-check)."""
+def _hex_to_regex(body: str) -> tuple[list, bytes]:
+    """A YARA hex string as bytes regexes, plus its longest fixed run (a cheap pre-check).
+
+    A jump longer than CHAIN_GAP (or unbounded) outside alternatives splits the string into pieces, found on their own
+    and chained by distance as YARA does: one regex with `.{0,}?` in it costs a scan to the end of the file per start.
+    Returns [(regex, min gap, max gap or None)]; the first piece has no gap."""
     toks = re.findall(r"~?[0-9A-Fa-f?]{2}|\[[^\]]*\]|[()|]", re.sub(r"//[^\n]*|/\*.*?\*/", "", body, flags=re.S))
+    pieces, gap = [], (0, 0)
     rx, run, best, depth = [], b"", b"", 0
     for t in toks:
         if t in "()|":
@@ -164,7 +178,12 @@ def _hex_to_regex(body: str) -> tuple[bytes, bytes]:
             if not m:
                 raise YaraError(f"bad jump {t}")
             lo, dash, hi = m.groups()
-            rx.append(".{%s,%s}?" % (lo or "0", hi) if dash else ".{%s}" % (lo or "0"))
+            lo_n, hi_n = int(lo or 0), (int(hi) if hi else None) if dash else int(lo or 0)
+            if depth == 0 and rx and (hi_n is None or hi_n - lo_n > CHAIN_GAP):
+                pieces.append(("".join(rx).encode("latin-1"), *gap))
+                rx, gap = [], (lo_n, hi_n)
+            else:
+                rx.append(".{%s,%s}?" % (lo or "0", hi) if dash else ".{%s}" % (lo or "0"))
             run = b""
             continue
         neg, h = t.startswith("~"), t.lstrip("~")
@@ -183,9 +202,13 @@ def _hex_to_regex(body: str) -> tuple[bytes, bytes]:
             elif depth == 0:
                 run += bytes([v])
                 best = max(best, run, key=len)
+    if not rx and pieces:                  # a long jump at the very end: back into the regex, as before
+        prev, glo, ghi = pieces.pop()
+        rx, gap = [prev.decode("latin-1"), ".{%d,%s}?" % (gap[0], "" if gap[1] is None else gap[1])], (glo, ghi)
     if not rx:
         raise YaraError("empty hex string")
-    return "".join(rx).encode("latin-1"), best
+    pieces.append(("".join(rx).encode("latin-1"), *gap))
+    return pieces, best
 
 
 def _b64_forms(text: bytes) -> list[bytes]:
@@ -212,10 +235,14 @@ class YString:
     fullword: bool = False
     wide: bool = False
     private: bool = False
+    chain: list = field(default_factory=list)       # [(regex, min gap, max gap)] for a hex string split at long jumps
 
     def find(self, ctx) -> list[tuple[int, int]]:
         hits = []
-        if self.regex is not None:
+        if self.chain:
+            if not self.atom or ctx.may_contain(self.atom, False):
+                hits = _chain(self.chain, ctx, self.name)[:MAX_MATCHES]
+        elif self.regex is not None:
             if self.atom and not ctx.may_contain(self.atom, False):
                 return hits
             for m in self.regex.finditer(ctx.data):
@@ -241,6 +268,36 @@ class YString:
         after = data[off + n:off + n + step]
         isw = lambda b: bool(b) and b[:1].isalnum() and (step == 1 or b[1:2] == b"\0")
         return not isw(before) and not isw(after)
+
+
+def _chain(pieces: list, ctx, name: str) -> list[tuple[int, int]]:
+    """Matches of pieces in order, each starting within its gap after the previous one ends; the earliest next piece
+    wins, as the lazy jump `.{lo,hi}?` would. Linear in the matches of each piece, not in the file times the jump."""
+    found = []
+    for rx, _, _ in pieces:
+        ms = []
+        for m in rx.finditer(ctx.data):
+            ms.append((m.start(), m.end()))
+            if len(ms) >= CHAIN_MATCHES:
+                ctx.note(f"YARA string {name}: more than {CHAIN_MATCHES} matches of one piece, the rest not chained")
+                break
+        if not ms:
+            return []
+        found.append(ms)
+    valid = None                           # (start, end of the whole chain) of the next piece's usable matches
+    for k in range(len(pieces) - 1, -1, -1):
+        if valid is None:
+            valid = found[k]
+            continue
+        lo, hi = pieces[k + 1][1], pieces[k + 1][2]
+        starts = [v[0] for v in valid]
+        cur = []
+        for s, e in found[k]:
+            i = bisect.bisect_left(starts, e + lo)
+            if i < len(valid) and (hi is None or valid[i][0] <= e + hi):
+                cur.append((s, valid[i][1]))
+        valid = cur
+    return [(s, end - s) for s, end in valid]
 
 
 def _compile_string(src: _Src, name: str) -> YString:
@@ -276,13 +333,18 @@ def _compile_string(src: _Src, name: str) -> YString:
             src.expect(")")
     ys = YString(name, kind, fullword="fullword" in mods, wide="wide" in mods, private="private" in mods)
     if kind == "hex":
-        rx, ys.atom = _hex_to_regex(body)
-        ys.regex = re.compile(rx, re.S)
+        pieces, ys.atom = _hex_to_regex(body)
+        try:
+            compiled = [(re.compile(rx, re.S), lo, hi) for rx, lo, hi in pieces]
+        except (re.error, OverflowError) as e:
+            raise YaraError(f"hex string this engine cannot read: {e}") from None
+        ys.regex = compiled[0][0]
+        ys.chain = compiled if len(compiled) > 1 else []
         return ys
     if kind == "regex":
         rx = _yara_regex(pattern)
-        if NESTED_REPEAT.search(rx):
-            raise YaraError("regular expression with a repeat inside a repeat (it can take forever in Python's engine)")
+        _check_regex(rx)
+        rx = _cap_repeats(rx)
         if "wide" in mods:
             rx = _widen(rx) if "ascii" not in mods else f"(?:{rx})|(?:{_widen(rx)})"
         try:
@@ -317,6 +379,60 @@ def _compile_string(src: _Src, name: str) -> YString:
 def _yara_regex(p: str) -> str:
     # shortcut: YARA's regex dialect is close to Python's; only the differences seen in real rules are mapped
     return p.replace("\\/", "/")
+
+
+def _check_regex(rx: str, nested: re.Pattern = NESTED_REPEAT) -> None:
+    """Refuse the shapes that make Python's backtracking engine take exponential time."""
+    if nested.search(rx):
+        raise YaraError("regular expression with a repeat inside a repeat (it can take forever in Python's engine)")
+    for m in ALT_REPEAT.finditer(rx):
+        firsts = [_plain_first(alt) for alt in re.split(r"(?<!\\)\|", m.group(1).removeprefix("?:"))]
+        if None in firsts or len(set(firsts)) < len(firsts):
+            raise YaraError("regular expression repeating alternatives that can match the same text "
+                            "(it can take forever in Python's engine)")
+
+
+def _plain_first(alt: str) -> str | None:
+    """The first character of an alternative made only of literal characters, else None."""
+    chars, i = [], 0
+    while i < len(alt):
+        if alt[i] == "\\":
+            m = re.match(r"\\x[0-9A-Fa-f]{2}|\\[^A-Za-z0-9]", alt[i:])
+            if not m:
+                return None
+            chars.append(m.group())
+            i += m.end()
+        elif alt[i] in ".[]()?*+{}^$|":
+            return None
+        else:
+            chars.append(alt[i])
+            i += 1
+    return chars[0] if chars else None
+
+
+def _cap_repeats(p: str) -> str:
+    """`*`, `+` and `{n,}` bounded at SCAN_LIMIT, as YARA bounds every match: one start can no longer scan the whole file."""
+    out, i = [], 0
+    while i < len(p):
+        c = p[i]
+        if c == "\\":
+            out.append(p[i:i + 2])
+            i += 2
+        elif c == "[":
+            j = i + 1 + (p[i + 1:i + 2] == "^")
+            j += p[j:j + 1] == "]"
+            while j < len(p) and p[j] != "]":
+                j += 2 if p[j] == "\\" else 1
+            out.append(p[i:j + 1])
+            i = j + 1
+        elif c in "*+":
+            out.append("{%d,%d}" % (c == "+", SCAN_LIMIT))
+            i += 1
+        else:
+            m = re.match(r"\{(\d+),\}", p[i:])
+            out.append("{%s,%d}" % (m.group(1), max(int(m.group(1)), SCAN_LIMIT)) if m else c)
+            i += m.end() if m else 1
+    return "".join(out)
 
 
 def _hex_end(s: str, i: int) -> int:
@@ -369,43 +485,41 @@ def _widen(p: str) -> str:
 
 
 def _regex_atom(p: str) -> bytes:
-    """A literal that every match must contain: the longest run of plain characters outside groups."""
+    """A literal that every match must contain: the longest run of plain characters outside groups, none of them
+    optional or repeated (`ab?c` and `ab+c` hold neither "abc" nor, for `ab?c`, "ab")."""
     best, run, depth, i = "", "", 0, 0
     while i < len(p):
-        c = p[i]
+        c, lit = p[i], None
         if c == "\\" and i + 1 < len(p):
             e = p[i + 1]
-            lit = e if not e.isalnum() else None
             if e == "x" and re.match(r"[0-9A-Fa-f]{2}", p[i + 2:i + 4]):
-                lit, i = chr(int(p[i + 2:i + 4], 16)), i + 2
-            i += 2
-            if lit is not None and depth == 0 and not (i < len(p) and p[i] in "?*{"):
-                run += lit
-                best = max(best, run, key=len)
+                lit, i = chr(int(p[i + 2:i + 4], 16)), i + 4
             else:
-                run = ""
+                lit, i = (e if not e.isalnum() else None), i + 2
+        elif c == "[":
+            j = i + 1 + (p[i + 1:i + 2] == "^")
+            j += p[j:j + 1] == "]"
+            while j < len(p) and p[j] != "]":
+                j += 2 if p[j] == "\\" else 1
+            i = j + 1
+        elif c == "{":
+            j = p.find("}", i)
+            i = len(p) if j < 0 else j + 1
+        elif c in "()|.^$?*+":
+            if c == "|" and depth == 0:
+                return b""                         # top-level alternation: no single required literal
+            depth += (c == "(") - (c == ")")
+            i += 1
+        else:
+            lit, i = c, i + 1
+        quant = p[i:i + 1]
+        if lit is None or depth > 0 or quant in ("?", "*", "{"):
+            run = ""                               # not a literal, inside a group, or maybe absent
             continue
-        if c in "([":
-            depth += 1
-            run = ""
-            if c == "[":
-                j = p.find("]", i + 2)
-                i = len(p) if j < 0 else j + 1
-                depth -= 1
-                continue
-        elif c == ")":
-            depth -= 1
-            run = ""
-        elif c in ".^$|+":
-            run = "" if c != "+" else run
-            if c == "|":
-                return b""                       # top-level alternation: no single required literal
-        elif c in "?*{":
-            run = run[:-1]
-        elif depth == 0:
-            run += c
-            best = max(best, run, key=len)
-        i += 1
+        run += lit
+        best = max(best, run, key=len)
+        if quant == "+":
+            run = ""                               # repeated: what follows is not next to it
     return best.encode("latin-1") if len(best) >= 3 else b""
 
 
@@ -454,8 +568,9 @@ class _Cond:
                 return ("rx", None)
             pattern, flags = s.regex()
             try:
+                _check_regex(_yara_regex(pattern), UNBOUNDED_NESTED)     # fixed counts like ([0-9]{4}-){3} are safe
                 return ("rx", re.compile(_yara_regex(pattern).encode("latin-1"), (re.I if "i" in flags else 0) | (re.S if "s" in flags else 0)))
-            except re.error as e:
+            except (re.error, OverflowError, UnicodeEncodeError) as e:
                 s.err(f"bad regular expression: {e}")
         m = _TOKEN.match(s.s, s.i)
         if not m:
@@ -480,17 +595,18 @@ class _Cond:
             self.src.err(f"expected {value!r}, found {v!r}")
 
     # precedence, lowest first
+    # `and` / `or` chains are flat: a rule with 2,000 alternatives must not need 2,000 nested evaluations
     def expr(self):
-        node = self.and_()
+        nodes = [self.and_()]
         while self.take("or"):
-            node = ("or", node, self.and_())
-        return node
+            nodes.append(self.and_())
+        return nodes[0] if len(nodes) == 1 else ("or", *nodes)
 
     def and_(self):
-        node = self.not_()
+        nodes = [self.not_()]
         while self.take("and"):
-            node = ("and", node, self.not_())
-        return node
+            nodes.append(self.not_())
+        return nodes[0] if len(nodes) == 1 else ("and", *nodes)
 
     def not_(self):
         if self.take("not"):
@@ -834,7 +950,7 @@ def compile_text(text: str, source: str = "<rules>", externals: dict | None = No
             rule = _rule(src, modules, known, externals, source)
             known[rule.name] = rule
             rs.rules.append(rule)
-        except (YaraError, ValueError, IndexError, RecursionError) as e:
+        except Exception as e:             # one rule this engine cannot read never stops the others loading
             name = re.match(r"\s*(?:(?:private|global)\s+)*rule\s+(\w+)", src.s[start:start + 300])
             rs.skipped.append((source, name.group(1) if name else "", str(e).split(": ", 1)[-1]))
             nxt = re.compile(r"\n\s*(?:(?:(?:private|global)\s+)*rule\s+\w+|include\b|import\b)").search(src.s, max(src.i, start + 1))
@@ -908,6 +1024,10 @@ def load_rules(paths, externals: dict | None = None) -> RuleSet:
 
 # ── evaluation ────────────────────────────────────────────────────────────────
 
+class _Timeout(Exception):
+    """The time given to one file's scan ran out."""
+
+
 class _Ctx:
     def __init__(self, data: bytes):
         self.data = data
@@ -917,11 +1037,27 @@ class _Ctx:
         self.results: dict = {}
         self._grams: dict = {}
         self.externals: dict = {}
+        self.counts = ByteCounts(data)
+        self.digests: dict = {}
+        self.deadline: float | None = None
+        self.limits: list[str] = []
+
+    def note(self, text: str) -> None:
+        if text not in self.limits:
+            self.limits.append(text)
+
+    def tick(self) -> None:
+        # >=: Windows' monotonic clock moves in ~15 ms steps
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise _Timeout
 
     def may_contain(self, needle: bytes, nocase: bool) -> bool:
-        """A fast 'no': every 4-byte window of the file goes in a set once, then each string costs one lookup."""
-        if len(needle) < 4 or len(self.data) > GRAM_LIMIT:
+        """A fast 'no': every 4-byte window of the file goes in a set once, then each string costs one lookup.
+        Past GRAM_LIMIT the set would cost far more memory than the file, so the file is searched directly."""
+        if len(needle) < 4:
             return True
+        if len(self.data) > GRAM_LIMIT:
+            return needle in (self.lower if nocase else self.data)
         grams = self._grams.get(nocase)
         if grams is None:
             hay = self.lower if nocase else self.data
@@ -931,13 +1067,14 @@ class _Ctx:
     def matches(self, rule: YaraRule, name: str):
         key = (id(rule), name)
         if key not in self.cache:
+            self.tick()
             self.cache[key] = rule.strings[name].find(self)
         return self.cache[key]
 
     @property
     def pe(self):
         if self._pe is None:
-            self._pe = _PE(self.data)
+            self._pe = _PE(self.data, self.counts)
         return self._pe
 
 
@@ -950,10 +1087,9 @@ def _eval(node, ctx: _Ctx, rule: YaraRule, env: dict):
     if op == "lit":
         return node[1]
     if op == "and":
-        a = _eval(node[1], ctx, rule, env)
-        return bool(a) and bool(_eval(node[2], ctx, rule, env))
+        return all(bool(_eval(n, ctx, rule, env)) for n in node[1:])
     if op == "or":
-        return bool(_eval(node[1], ctx, rule, env)) or bool(_eval(node[2], ctx, rule, env))
+        return any(bool(_eval(n, ctx, rule, env)) for n in node[1:])
     if op == "not":
         v = _eval(node[1], ctx, rule, env)
         return UNDEF if v is UNDEF else not v
@@ -1079,7 +1215,14 @@ def _root(node):
 
 
 def _quantify(quant, items, test, ctx, rule, env):
-    items = list(items)
+    if not isinstance(items, range):       # a range stays lazy: (0..filesize) must not become a list
+        items = list(items)
+    each = test
+
+    def test(i):
+        ctx.tick()
+        return each(i)
+
     kind, val = quant
     hits = 0
     if kind == "kw" and val == "any":
@@ -1127,8 +1270,8 @@ _ORDINALS = {"ws2_32.dll": _WS2_32, "wsock32.dll": _WS2_32}
 class _PE:
     """The facts the pe module exposes, read with kira-scan's own PE parser."""
 
-    def __init__(self, data: bytes):
-        self.info = info = parse_pe(data)
+    def __init__(self, data: bytes, counts: ByteCounts | None = None):
+        self.info = info = parse_pe(data, counts)
         self._imphash = None
         self.ok = info is not None
         if not self.ok:
@@ -1257,19 +1400,34 @@ def _module(node, ctx, rule, env):
 def _math_hash(mod, name, args, ctx):
     if any(a is UNDEF for a in args):
         return UNDEF
+    ints = len(args) >= 2 and all(isinstance(a, int) and not isinstance(a, bool) for a in args[:2])
 
-    def region():
-        if len(args) >= 1 and isinstance(args[0], str):
-            return args[0].encode("latin-1")
-        if len(args) >= 2 and isinstance(args[0], int) and isinstance(args[1], int):
-            if args[0] < 0 or args[0] > len(ctx.data):
-                return None
-            return ctx.data[args[0]:args[0] + max(args[1], 0)]
-        return None
+    def span(a):
+        """(start, end) of an (offset, size) pair as YARA reads it, or None (offset outside the file)."""
+        if a[0] < 0 or a[0] > len(ctx.data):
+            return None
+        return a[0], a[0] + max(a[1], 0)
+
+    def region_counts():
+        """(byte counts, length) of the bytes the arguments name, from the shared counts for file ranges."""
+        if args and isinstance(args[0], str):
+            b = args[0].encode("latin-1")
+            return [b.count(bytes([i])) for i in range(256)] if b else [0] * 256, len(b)
+        if not ints or span(args) is None:
+            return None, 0
+        return ctx.counts.counts(*span(args))
 
     if mod == "hash":
-        b = region()
-        if b is None:
+        if args and isinstance(args[0], str):
+            b = args[0].encode("latin-1")
+        elif ints and span(args) is not None:
+            key = (name, *span(args))
+            if key not in ctx.digests:     # a loop asking for the same range again pays once
+                b = ctx.data[slice(*span(args))]
+                ctx.digests[key] = zlib.crc32(b) & 0xFFFFFFFF if name == "crc32" else \
+                    sum(b) & 0xFFFFFFFF if name == "checksum32" else hashlib.new(name, b).hexdigest()
+            return ctx.digests[key]
+        else:
             return UNDEF
         if name == "crc32":
             return zlib.crc32(b) & 0xFFFFFFFF
@@ -1286,25 +1444,28 @@ def _math_hash(mod, name, args, ctx):
         return (min if name == "min" else max)(args[0], args[1])
     if name in ("count", "percentage"):
         byte, rest = args[0], args[1:]
-        b = ctx.data if not rest else ctx.data[rest[0]:rest[0] + rest[1]]
-        if not b:
+        if not isinstance(byte, int) or not 0 <= byte <= 255:
             return UNDEF
-        c = b.count(bytes([byte & 0xFF]))
-        return c if name == "count" else c / len(b)
-    b = region()
-    if not b:
+        if rest:
+            if len(rest) < 2 or span(rest) is None:
+                return UNDEF
+            counts, n = ctx.counts.counts(*span(rest))
+        else:
+            counts, n = ctx.counts.counts()
+        if not n:
+            return UNDEF
+        c = counts[byte]
+        return c if name == "count" else c / n
+    counts, n = region_counts()
+    if not n:
         return UNDEF
     if name == "entropy":
-        counts = [0] * 256
-        for x in b:
-            counts[x] += 1
-        n = len(b)
         return -sum(c / n * math.log2(c / n) for c in counts if c)
     if name == "mean":
-        return sum(b) / len(b)
+        return sum(v * c for v, c in enumerate(counts)) / n
     if name == "deviation":
         mean = args[-1]
-        return sum(abs(x - mean) for x in b) / len(b)
+        return sum(abs(v - mean) * c for v, c in enumerate(counts)) / n
     return UNDEF
 
 
@@ -1313,20 +1474,31 @@ def target(data: bytes) -> _Ctx:
     return _Ctx(data)
 
 
-def scan(rs: RuleSet, data, externals: dict | None = None) -> list[Match]:
+def scan(rs: RuleSet, data, externals: dict | None = None, timeout: float | None = None,
+         limits: list | None = None) -> list[Match]:
     """Every rule of `rs` that matches `data` (bytes or a `target`), in rule order; private rules are not reported.
 
     `externals` gives this file's values for external variables (filename, filepath, ...); rules compiled with
-    defaults for them use those defaults otherwise."""
+    defaults for them use those defaults otherwise. `timeout` (seconds) is checked before each string search and loop
+    step; what was not evaluated, and why, is appended to `limits`."""
     ctx = data if isinstance(data, _Ctx) else _Ctx(data)
     ctx.externals = externals or {}
+    ctx.deadline = time.monotonic() + timeout if timeout else None
     data = ctx.data
     out = []
     failed_globals = set()
-    for rule in rs.rules:
+    for n, rule in enumerate(rs.rules):
         try:
             ok = bool(_eval(rule.condition, ctx, rule, {}))
-        except (RecursionError, MemoryError):
+        except _Timeout:
+            ctx.note(f"YARA: time limit of {timeout:g} s reached, {len(rs.rules) - n} of {len(rs.rules)} rule(s) "
+                     "not evaluated")
+            break
+        except RecursionError:
+            ctx.note(f"YARA rule {rule.name}: condition too deeply nested to evaluate, counted as not matching")
+            ok = False
+        except Exception as e:             # a rule the engine cannot evaluate on this file never ends the scan
+            ctx.note(f"YARA rule {rule.name}: not evaluated ({type(e).__name__}: {e}), counted as not matching")
             ok = False
         if rule.is_global and not ok:
             failed_globals.add(rule.namespace)
@@ -1337,4 +1509,6 @@ def scan(rs: RuleSet, data, externals: dict | None = None) -> list[Match]:
         shown = [(n, h[0], data[h[0]:h[0] + min(h[1], 48)]) for n, s in rule.strings.items() if not s.private
                  for h in ctx.cache.get((id(rule), n), [])[:3]]
         out.append(Match(rule.name, rule.tags, rule.meta, shown, rule.namespace))
+    if limits is not None:
+        limits += [x for x in ctx.limits if x not in limits]
     return out
