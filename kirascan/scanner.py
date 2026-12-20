@@ -122,7 +122,7 @@ def scan_file(path: Path, rules: list[Rule], max_bytes: int = 32 << 20, iocs: bo
     content = (data, data.lower())
     # For PEs, API rules look at what the binary actually *uses* (imports it doesn't re-export),
     # not every string it contains: kernel32.dll exporting VirtualAllocEx says nothing about intent.
-    imports = b"\0" + "\0".join(dict.fromkeys(pe.used_imports)).encode() + b"\0" if pe else None
+    imports = b"\0" + "\0".join(pe.used_imports).encode() + b"\0" if pe else None
     import_view = (imports, imports.lower()) if imports else None
     for rule in rules:
         by_imports = rule.scope == "imports" and pe is not None

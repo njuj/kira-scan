@@ -25,7 +25,13 @@ up to 2x between runs on 0.2.0, so they are rounded); the tests in `tests/test_h
   reason:
   - unbounded hex jumps (`{ 4D [-] 5A [-] 50 }`) were one lazy regex that rescanned the file from every start
     (64 KB: 21–54 s, four times longer for every doubling); hex strings are now split at jumps longer than 200 bytes
-    and the pieces chained by distance, as YARA does (64 KB: 0.05 s);
+    and the pieces chained by distance, as YARA does (64 KB: 0.06 s);
+  - several variable jumps in one hex string (`{ 4D [0-200] 4D [0-200] 4D 5A }`) backtracked over every length of
+    every jump: two jumps over 4 KB of `M` took 2 s, three did not finish in 100 s, and one regex search cannot be
+    interrupted by the time limit. Such strings are now split at each variable jump too (three jumps over 64 KB:
+    0.2 s); the pieces are found at every start, overlapping, as YARA reports them. A jump over 200 bytes inside
+    alternatives (25 s over 64 KB) is refused, as YARA refuses it, and so are variable jumps inside alternatives
+    whose lengths combine to more than 201 tries per start;
   - repeated alternatives that can match the same text (`(a|aa)+b`: 26 characters 0.1 s, 32 characters 1.2–3.3 s,
     about 1.7 times longer per character) are refused like nested repeats;
   - a regex in a `matches /…/` condition was not checked at all, and its subject is a file or section name from the
@@ -33,7 +39,7 @@ up to 2x between runs on 0.2.0, so they are rounded); the tests in `tests/test_h
     inside repeats and overlapping repeated alternatives (fixed counts such as `([0-9A-F]{4}-){3}`, used by
     signature-base, still load);
   - `for any i in (0..50000000)` built a list of 50 million numbers first and did not finish in 130 s; ranges stay
-    lazy and a per-file `--timeout` (default 300 s) is checked before every string search and loop step.
+    lazy and a per-file `--timeout` (default 300 s) is checked before every string search and loop step;
   - regex matches are bounded at 4,096 bytes, YARA's own scan limit (`YR_RE_SCAN_LIMIT`), so `*`, `+` and `{n,}`
     cannot run past it from a start. This aligns the semantics with YARA; Python's engine already handled the simple
     `.*` probe (`/abc.*xyz/s` over 1 MB: 0.1 s before, 0.04 s after).

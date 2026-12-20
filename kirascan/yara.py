@@ -51,7 +51,7 @@ SCAN_LIMIT = 4096         # YARA's YR_RE_SCAN_LIMIT: no regex match is longer, s
 CHAIN_GAP = 200           # YARA's YR_STRING_CHAINING_THRESHOLD: a longer hex jump splits the string in pieces
 # shortcut: catches the classic catastrophic shapes like (a+)+ or (\w*\s?)*; YARA's own engine needs no such guard
 NESTED_REPEAT = re.compile(r"\((?:[^()\\]|\\.)*[+*}](?:[^()\\]|\\.)*\)[+*{]")
-# an unbounded repeat inside a repeat: for regexes this engine did not refuse before (kira-scan's JSON rules)
+# only unbounded repeats inside repeats: JSON rules and condition regexes in real rule sets use fixed counts like ([0-9]{4}-){3}
 UNBOUNDED_NESTED = re.compile(r"\((?:[^()\\]|\\.)*(?:[+*]|\{\d*,\})(?:[^()\\]|\\.)*\)[+*{]")
 ALT_REPEAT = re.compile(r"\(((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*)\)[+*{]")
 STR_MODS = {"nocase", "wide", "ascii", "fullword", "private", "xor", "base64", "base64wide"}
@@ -162,8 +162,23 @@ def _hex_to_regex(body: str) -> tuple[list, bytes]:
 
     A jump longer than CHAIN_GAP (or unbounded) outside alternatives splits the string into pieces, found on their own
     and chained by distance as YARA does: one regex with `.{0,}?` in it costs a scan to the end of the file per start.
+    So does every variable jump when there are several: Python's engine would retry each length of each jump.
     Returns [(regex, min gap, max gap or None)]; the first piece has no gap."""
     toks = re.findall(r"~?[0-9A-Fa-f?]{2}|\[[^\]]*\]|[()|]", re.sub(r"//[^\n]*|/\*.*?\*/", "", body, flags=re.S))
+    outside, retries, depth = 0, 1, 0
+    for t in toks:
+        depth += (t == "(") - (t == ")")
+        m = re.fullmatch(r"\[\s*(\d*)\s*(-?)\s*(\d*)\s*\]", t) if t.startswith("[") else None
+        if m and m.group(2) and m.group(1) != m.group(3):
+            outside += not depth
+            # jumps inside alternatives stay in the regex: each start retries every combination of their lengths
+            # (one over CHAIN_GAP is refused below with its own reason)
+            if depth and m.group(3) and int(m.group(3)) <= CHAIN_GAP:
+                retries *= int(m.group(3)) - int(m.group(1) or 0) + 1
+    if retries > CHAIN_GAP + 1:
+        raise YaraError("variable jumps inside alternatives with too many combined lengths "
+                        "(it can take forever in Python's engine)")
+    split_all = outside > 1
     pieces, gap = [], (0, 0)
     rx, run, best, depth = [], b"", b"", 0
     for t in toks:
@@ -179,7 +194,11 @@ def _hex_to_regex(body: str) -> tuple[list, bytes]:
                 raise YaraError(f"bad jump {t}")
             lo, dash, hi = m.groups()
             lo_n, hi_n = int(lo or 0), (int(hi) if hi else None) if dash else int(lo or 0)
-            if depth == 0 and rx and (hi_n is None or hi_n - lo_n > CHAIN_GAP):
+            if hi_n is not None and hi_n < lo_n:
+                raise YaraError(f"bad jump {t}")
+            if depth and (hi_n is None or hi_n > CHAIN_GAP):
+                raise YaraError(f"jumps over {CHAIN_GAP} are not allowed inside alternatives (YARA refuses them too)")
+            if depth == 0 and rx and (hi_n is None or hi_n - lo_n > CHAIN_GAP or (split_all and hi_n != lo_n)):
                 pieces.append(("".join(rx).encode("latin-1"), *gap))
                 rx, gap = [], (lo_n, hi_n)
             else:
@@ -202,7 +221,7 @@ def _hex_to_regex(body: str) -> tuple[list, bytes]:
             elif depth == 0:
                 run += bytes([v])
                 best = max(best, run, key=len)
-    if not rx and pieces:                  # a long jump at the very end: back into the regex, as before
+    if not rx and pieces:                  # a jump at the very end only widens the last piece
         prev, glo, ghi = pieces.pop()
         rx, gap = [prev.decode("latin-1"), ".{%d,%s}?" % (gap[0], "" if gap[1] is None else gap[1])], (glo, ghi)
     if not rx:
@@ -235,7 +254,7 @@ class YString:
     fullword: bool = False
     wide: bool = False
     private: bool = False
-    chain: list = field(default_factory=list)       # [(regex, min gap, max gap)] for a hex string split at long jumps
+    chain: list = field(default_factory=list)       # [(regex, min gap, max gap)] for a hex string split at jumps
 
     def find(self, ctx) -> list[tuple[int, int]]:
         hits = []
@@ -272,18 +291,31 @@ class YString:
 
 def _chain(pieces: list, ctx, name: str) -> list[tuple[int, int]]:
     """Matches of pieces in order, each starting within its gap after the previous one ends; the earliest next piece
-    wins, as the lazy jump `.{lo,hi}?` would. Linear in the matches of each piece, not in the file times the jump."""
-    found = []
+    wins, as the lazy jump `.{lo,hi}?` would. Each piece is only searched where the previous one allows it, and the
+    work is linear in those matches, not in the file times the jump."""
+    data, found, windows = ctx.data, [], [(0, len(ctx.data))]
     for rx, _, _ in pieces:
-        ms = []
-        for m in rx.finditer(ctx.data):
-            ms.append((m.start(), m.end()))
+        ms, nxt = [], 0                    # nxt: the first match start not taken; none lies between windows
+        for a, b in windows:
+            if nxt > b:
+                continue
+            for m in rx.finditer(data, max(a, nxt)):
+                nxt = m.start()
+                if nxt > b or len(ms) >= CHAIN_MATCHES:
+                    break
+                ms.append((nxt, m.end(1)))
+            else:
+                break                      # no match left up to the end of the file
             if len(ms) >= CHAIN_MATCHES:
-                ctx.note(f"YARA string {name}: more than {CHAIN_MATCHES} matches of one piece, the rest not chained")
                 break
+        if len(ms) >= CHAIN_MATCHES:
+            ctx.note(f"YARA string {name}: more than {CHAIN_MATCHES} matches of one piece, the rest not chained")
         if not ms:
             return []
         found.append(ms)
+        if len(found) < len(pieces):
+            lo, hi = pieces[len(found)][1:]
+            windows = _merge(sorted((e + lo, len(data) if hi is None else e + hi) for _, e in ms))
     valid = None                           # (start, end of the whole chain) of the next piece's usable matches
     for k in range(len(pieces) - 1, -1, -1):
         if valid is None:
@@ -298,6 +330,16 @@ def _chain(pieces: list, ctx, name: str) -> list[tuple[int, int]]:
                 cur.append((s, valid[i][1]))
         valid = cur
     return [(s, end - s) for s, end in valid]
+
+
+def _merge(spans: list) -> list:
+    out = []
+    for a, b in spans:
+        if out and a <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
 
 
 def _compile_string(src: _Src, name: str) -> YString:
@@ -335,7 +377,8 @@ def _compile_string(src: _Src, name: str) -> YString:
     if kind == "hex":
         pieces, ys.atom = _hex_to_regex(body)
         try:
-            compiled = [(re.compile(rx, re.S), lo, hi) for rx, lo, hi in pieces]
+            # chained pieces are found at every start, overlapping, as YARA finds them
+            compiled = [(re.compile(rx if len(pieces) == 1 else b"(?=(" + rx + b"))", re.S), lo, hi) for rx, lo, hi in pieces]
         except (re.error, OverflowError) as e:
             raise YaraError(f"hex string this engine cannot read: {e}") from None
         ys.regex = compiled[0][0]
@@ -343,7 +386,7 @@ def _compile_string(src: _Src, name: str) -> YString:
         return ys
     if kind == "regex":
         rx = _yara_regex(pattern)
-        _check_regex(rx)
+        check_regex(rx)
         rx = _cap_repeats(rx)
         if "wide" in mods:
             rx = _widen(rx) if "ascii" not in mods else f"(?:{rx})|(?:{_widen(rx)})"
@@ -381,7 +424,7 @@ def _yara_regex(p: str) -> str:
     return p.replace("\\/", "/")
 
 
-def _check_regex(rx: str, nested: re.Pattern = NESTED_REPEAT) -> None:
+def check_regex(rx: str, nested: re.Pattern = NESTED_REPEAT) -> None:
     """Refuse the shapes that make Python's backtracking engine take exponential time."""
     if nested.search(rx):
         raise YaraError("regular expression with a repeat inside a repeat (it can take forever in Python's engine)")
@@ -568,7 +611,7 @@ class _Cond:
                 return ("rx", None)
             pattern, flags = s.regex()
             try:
-                _check_regex(_yara_regex(pattern), UNBOUNDED_NESTED)     # fixed counts like ([0-9]{4}-){3} are safe
+                check_regex(_yara_regex(pattern), UNBOUNDED_NESTED)
                 return ("rx", re.compile(_yara_regex(pattern).encode("latin-1"), (re.I if "i" in flags else 0) | (re.S if "s" in flags else 0)))
             except (re.error, OverflowError, UnicodeEncodeError) as e:
                 s.err(f"bad regular expression: {e}")

@@ -74,17 +74,29 @@ class Strings(unittest.TestCase):
             rule rx_repeated_letter { strings: $a = /ab+cde/ condition: $a }
         ''', data), ["unbounded", "long_range", "rx_short", "rx_repeated_letter"])
 
+    def test_several_variable_jumps_match_at_every_start(self):
+        self.assertEqual(hits('''
+            rule chained { strings: $a = { 4D [0-3] 4D [1-2] 5A } condition: #a == 5 and @a[3] == 3 and @a[5] == 7 }
+            rule no_match { strings: $a = { 4D [0-1] 4D [0-1] 78 [5-6] 5A } condition: $a }
+        ''', b"xMMM5MZMMxZ"), ["chained"])
+
     def test_hostile_rules_are_refused_with_a_reason(self):
         rs = yara.compile_text(r'''
             rule alt_overlap { strings: $a = /(a|aa)+b/ condition: $a }
             rule cond_rx { condition: filename matches /(a+)+b/ }
             rule bad_range { strings: $a = { 4D [5-2] 5A } condition: $a }
             rule huge_repeat { condition: "x" matches /a{99999999999}/ }
+            rule long_jump_in_alternative { strings: $a = { ( 4D [0-300] 5A | 41 42 ) } condition: $a }
+            rule wide_jumps_in_alternative { strings: $a = { 88 ( 6A | 00 [1-20] 00 [1-20] 03 ) } condition: $a }
+            rule small_jumps_in_alternative { strings: $a = { 88 ( 6A | 00 [1-6] 00 [1-6] 03 ) } condition: $a }
             rule plain_alternatives { strings: $a = /(\x00|\x01|ab)+c/ condition: $a }
             rule fixed_counts { condition: filename matches /(\{[0-9A-F]{8}\-([0-9A-F]{4}\-){3}[0-9A-F]{12}\}\.){2}crmlog/ }
         ''', externals={"filename": ""})
-        self.assertEqual([r.name for r in rs.rules], ["plain_alternatives", "fixed_counts"])
-        self.assertEqual([s[1] for s in rs.skipped], ["alt_overlap", "cond_rx", "bad_range", "huge_repeat"])
+        self.assertEqual([r.name for r in rs.rules], ["small_jumps_in_alternative", "plain_alternatives", "fixed_counts"])
+        self.assertEqual([s[1] for s in rs.skipped], ["alt_overlap", "cond_rx", "bad_range", "huge_repeat",
+                                                     "long_jump_in_alternative", "wide_jumps_in_alternative"])
+        self.assertIn("over 200", rs.skipped[4][2])
+        self.assertIn("combined lengths", rs.skipped[5][2])
 
 
 class Conditions(unittest.TestCase):

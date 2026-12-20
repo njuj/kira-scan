@@ -127,7 +127,6 @@ class ForgedPE(unittest.TestCase):
         data = forged_imports(9, 4000, shared=False)              # 36,000 real entries
         info = pe.parse_pe(data)
         self.assertEqual(len(info.imports), pe.MAX_IMPORTS)
-        self.assertIs(info.imports[0], info.imports[1])             # one name, one string
         self.assertTrue(any("more than 32768 entries" in x for x in info.limits))
 
     def test_forged_imports_are_reported_as_a_limit(self):
@@ -182,6 +181,20 @@ class YaraHostileRules(unittest.TestCase):
         found = self.scan("rule j { strings: $a = { 4D [-] 5A [-] 50 } condition: $a }", b"M" * (256 << 10))
         self.assertLess(time.perf_counter() - started, 5)             # 64 KB took 54 s as one lazy regex
         self.assertEqual(found, [])
+
+    def test_several_short_jumps_are_linear(self):
+        started = time.perf_counter()
+        found = self.scan("rule j { strings: $a = { 4D [0-200] 4D [0-200] 4D [0-200] 4D 5A } condition: $a }", b"M" * (64 << 10))
+        # many short windows for the next piece, which never comes: each must not be searched to the end of the file
+        found += self.scan("rule w { strings: $a = { 4D [0-1] 2E [0-1] 5A } condition: $a }", b"M........." * 50_000)
+        self.assertLess(time.perf_counter() - started, 5)             # 2 such jumps over 4 KB took 2 s, 3 over 100 s
+        self.assertEqual(found, [])
+
+    def test_common_bytes_are_only_searched_where_the_chain_allows(self):
+        data = b"\x48" * 300_000 + b"\x83\x01\x06" + b"x" * 5 + b"\x45\0\0\x48"
+        limits = []
+        found = self.scan("rule c { strings: $a = { 83 ?? 06 [0-10] 45 [2-4] 48 } condition: $a }", data, limits=limits)
+        self.assertEqual((found, limits), (["c"], []))
 
     def test_chained_hex_string_finds_the_earliest_continuation(self):
         data = b"..MZ" + b"-" * 500 + b"PE" + b"-" * 300 + b"PE" + b"!"

@@ -75,7 +75,7 @@ def render_text(results, elapsed: float, style: Style, glyphs: dict = UNICODE, v
             branch = g["end"] if i == len(r.findings) - 1 else g["mid"]
             lines.append(f"     {style(branch, '2')} {style(f'+{f.score:<3}', color)} {clean(f.title)} " +
                          style(f"{g['dash']} {clean(f.detail)}", "2"))
-        for limit in getattr(r, "limits", []):
+        for limit in r.limits:
             lines.append(f"     {style('limit', '33')} {clean(limit)} " + style(f"{g['dash']} the analysis above is incomplete", "2"))
         if verbose:
             lines.append(style(f"     sha256    {r.hashes['sha256']}", "2"))
@@ -85,7 +85,7 @@ def render_text(results, elapsed: float, style: Style, glyphs: dict = UNICODE, v
             for kind, values in r.iocs.items():
                 more = f" (+{len(values) - 6})" if len(values) > 6 else ""
                 lines.append(style(f"     {kind:<10}", "36") + style(clean(", ".join(values[:6])) + more, "2"))
-        if r.findings or verbose or getattr(r, "limits", []):
+        if r.findings or verbose or r.limits:
             lines.append("")
 
     counts = {v: sum(r.verdict == v for r in results) for v in COLORS}
