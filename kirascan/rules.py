@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
 
+from .yara import UNBOUNDED_NESTED, YaraError, check_regex
+
 SEVERITY_SCORE = {"low": 5, "medium": 15, "high": 30, "critical": 60}
 SCOPES = ("content", "imports")
 
@@ -88,8 +90,9 @@ def _compile(raw: dict, source: str) -> Rule:
             raise RuleError(f"{source}:{rid}: bad hex pattern {h!r}") from None
     for r in raw.get("regex", []):
         try:
+            check_regex(r, UNBOUNDED_NESTED)
             patterns.append((r, "regex", re.compile(r.encode(), re.IGNORECASE if nocase else 0)))
-        except re.error as e:
+        except (re.error, OverflowError, YaraError) as e:
             raise RuleError(f"{source}:{rid}: bad regex {r!r}: {e}") from None
     if not patterns:
         raise RuleError(f"{source}:{rid}: rule has no patterns")

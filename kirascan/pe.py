@@ -11,7 +11,7 @@ import struct
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from .entropy import shannon
+from .entropy import ByteCounts
 
 MACHINES = {0x14C: "x86", 0x8664: "x64", 0xAA64: "arm64", 0x1C0: "arm", 0x1C4: "armnt"}
 
@@ -28,6 +28,7 @@ PE32_PLUS = 0x20B
 MAX_SECTIONS = 96
 MAX_DLLS = 512
 MAX_FUNCS = 4096
+MAX_IMPORTS = 32768   # all DLLs together; a real import table is far smaller
 
 
 @dataclass
@@ -64,6 +65,7 @@ class PEInfo:
     imported_dlls: list[str] = field(default_factory=list)
     exports: list[str] = field(default_factory=list)
     import_pairs: list[tuple] = field(default_factory=list)   # (dll, function name or ordinal), in file order
+    limits: list[str] = field(default_factory=list)            # tables that were cut short: the parse is incomplete
 
     @property
     def used_imports(self) -> list[str]:
@@ -93,8 +95,8 @@ class PEInfo:
         }
 
 
-def parse_pe(data: bytes) -> PEInfo | None:
-    """Return header info, or None if `data` is not a well-formed PE."""
+def parse_pe(data: bytes, counts: ByteCounts | None = None) -> PEInfo | None:
+    """Return header info, or None if `data` is not a well-formed PE. `counts` shares byte counts with the caller."""
     if len(data) < 0x40 or data[:2] != b"MZ":
         return None
     try:
@@ -106,6 +108,7 @@ def parse_pe(data: bytes) -> PEInfo | None:
         return None
 
     opt = e_lfanew + 24
+    counts = counts or ByteCounts(data)
     sections = []
     for i in range(min(nsections, MAX_SECTIONS)):
         off = opt + opt_size + i * 40
@@ -114,15 +117,22 @@ def parse_pe(data: bytes) -> PEInfo | None:
         name = data[off:off + 8].rstrip(b"\0").decode("latin-1")
         vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, off + 8)
         characteristics = struct.unpack_from("<I", data, off + 36)[0]
-        sections.append(Section(name, vaddr, vsize, rptr, rsize, characteristics, shannon(data[rptr:rptr + rsize])))
+        sections.append(Section(name, vaddr, vsize, rptr, rsize, characteristics, counts.entropy(rptr, rptr + rsize)))
 
     info = PEInfo(MACHINES.get(machine, hex(machine)), timestamp, bool(chars & FILE_DLL), sections)
+    if nsections > MAX_SECTIONS:
+        _note(info, f"section table: {nsections} sections declared, the first {MAX_SECTIONS} read")
     for parse in (_parse_imports, _parse_exports):
         try:
             parse(data, opt, opt_size, info)
         except struct.error:
             pass  # truncated table: keep whatever was read
     return info
+
+
+def _note(info: PEInfo, text: str) -> None:
+    if text not in info.limits:
+        info.limits.append(text)
 
 
 def _rva_to_offset(sections: list[Section], rva: int) -> int | None:
@@ -132,12 +142,17 @@ def _rva_to_offset(sections: list[Section], rva: int) -> int | None:
     return None
 
 
-def _cstr(data: bytes, off: int | None, limit: int = 256) -> str | None:
+def _cstr(data: bytes, off: int | None, limit: int = 256, memo: dict | None = None) -> str | None:
     if off is None or off >= len(data):
         return None
+    if memo is not None and off in memo:
+        return memo[off]
     end = data.find(b"\0", off, off + limit)
     raw = data[off:end if end != -1 else off + limit]
-    return raw.decode("latin-1") if raw else None
+    name = raw.decode("latin-1") if raw else None
+    if memo is not None:
+        memo[off] = name                   # many entries pointing at one name share one string
+    return name
 
 
 def _data_directory(data: bytes, opt: int, opt_size: int, index: int) -> tuple[int, bool]:
@@ -174,6 +189,7 @@ def _parse_imports(data: bytes, opt: int, opt_size: int, info: PEInfo) -> None:
         return
 
     size, fmt, ordinal_flag = (8, "<Q", 1 << 63) if plus else (4, "<I", 1 << 31)
+    seen, names, total = set(), {}, 0      # thunk slots already read, decoded names by offset, entries kept
     for _ in range(MAX_DLLS):
         if desc + 20 > len(data):
             break
@@ -187,15 +203,23 @@ def _parse_imports(data: bytes, opt: int, opt_size: int, info: PEInfo) -> None:
         for _ in range(MAX_FUNCS):
             if thunk is None or thunk + size > len(data):
                 break
+            if thunk in seen:              # descriptors sharing one thunk array: each slot is read once
+                _note(info, "import table: descriptors share thunk entries (read once)")
+                break
+            seen.add(thunk)
             value = struct.unpack_from(fmt, data, thunk)[0]
             if value == 0:
                 break
+            total += 1
+            if total > MAX_IMPORTS:
+                _note(info, f"import table: more than {MAX_IMPORTS} entries, the rest not read")
+                return
             if value & ordinal_flag:
                 if dll:
                     info.import_pairs.append((dll, value & 0xFFFF))
             else:
                 hint_name = _rva_to_offset(info.sections, value & 0x7FFFFFFF)
-                name = _cstr(data, hint_name + 2 if hint_name is not None else None)
+                name = _cstr(data, hint_name + 2 if hint_name is not None else None, memo=names)
                 if name:
                     info.imports.append(name)
                     if dll:

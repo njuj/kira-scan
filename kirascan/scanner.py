@@ -20,7 +20,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from .entropy import shannon
+from .entropy import ByteCounts
 from .hashing import file_hashes
 from .iocs import extract_strings, find_iocs
 from .pe import PACKER_SECTIONS, parse_pe
@@ -30,6 +30,7 @@ from .rules import Rule
 HIGH_ENTROPY = 7.2
 BEHAVIOR_CAP = 60
 DOS_STUB = b"This program cannot be run in DOS mode"
+STUB_END = re.compile(rb"\.\r?\r?\n\$")
 EXEC_EXTS = {".exe", ".dll", ".sys", ".scr", ".com", ".cpl", ".ocx", ".efi", ".drv", ".mui", ".node", ".pyd"}
 DOUBLE_EXT = re.compile(
     r"\.(pdf|docx?|xlsx?|pptx?|txt|rtf|jpe?g|png|gif|zip|rar|mp[34])\.(exe|scr|com|pif|bat|cmd|js|jse|vbs|vbe|ps1|lnk|hta)$",
@@ -51,6 +52,7 @@ MAGIC = [
 # Formats that are high-entropy by design; flagging them would be pure noise.
 COMPRESSED = {"ZIP / OOXML archive", "RAR archive", "7-Zip archive", "GZIP archive", "PNG image", "JPEG image"}
 
+RLO = "\u202e"       # right-to-left override, written as an escape: never a literal bidi character in source
 YARA_SCORE = 70      # a rule without meta.score: a deliberate detection, enough for "malicious" alone
 EXTERNALS = ("filename", "filepath", "extension", "filetype", "owner")
 
@@ -78,6 +80,7 @@ class ScanResult:
     pe: dict | None = None
     virustotal: dict | None = None
     elapsed_ms: float = 0.0
+    limits: list[str] = field(default_factory=list)    # parts not analysed in full: the verdict may miss something
 
     @property
     def score(self) -> int:
@@ -103,15 +106,18 @@ def detect_type(data: bytes) -> str:
 
 
 def scan_file(path: Path, rules: list[Rule], max_bytes: int = 32 << 20, iocs: bool = True,
-              yara_rules: "yara.RuleSet | None" = None) -> ScanResult:
+              yara_rules: "yara.RuleSet | None" = None, yara_timeout: float | None = None) -> ScanResult:
     start = time.perf_counter()
     with open(path, "rb") as f:
         data = f.read(max_bytes)
 
-    res = ScanResult(str(path), path.stat().st_size, detect_type(data), file_hashes(path), round(shannon(data), 3))
-    res.findings += _name_heuristics(path, data)
-    pe = parse_pe(data)
+    counts = ByteCounts(data)
+    res = ScanResult(str(path), path.stat().st_size, detect_type(data), file_hashes(path), round(counts.entropy(), 3))
+    pe = parse_pe(data, counts)
+    res.findings += _name_heuristics(path, pe)
     res.findings += _content_heuristics(data, res, pe)
+    if pe is not None:
+        res.limits += pe.limits
 
     content = (data, data.lower())
     # For PEs, API rules look at what the binary actually *uses* (imports it doesn't re-export),
@@ -129,7 +135,7 @@ def scan_file(path: Path, rules: list[Rule], max_bytes: int = 32 << 20, iocs: bo
             res.findings.append(Finding(rule.description, ", ".join(hits), rule.score, kind, f"rule:{rule.id}"))
 
     if yara_rules is not None and yara_rules.rules:
-        res.findings += _yara_findings(path, data, pe, yara_rules)
+        res.findings += _yara_findings(path, data, pe, yara_rules, yara_timeout, res.limits)
 
     if iocs:
         res.iocs = find_iocs(extract_strings(data))
@@ -137,12 +143,12 @@ def scan_file(path: Path, rules: list[Rule], max_bytes: int = 32 << 20, iocs: bo
     return res
 
 
-def _yara_findings(path: Path, data: bytes, pe, rs: "yara.RuleSet") -> list[Finding]:
+def _yara_findings(path: Path, data: bytes, pe, rs: "yara.RuleSet", timeout: float | None, limits: list) -> list[Finding]:
     # the external variables THOR-style rule sets (signature-base) test, filled in for this file
     ext = {"filename": path.name, "filepath": str(path.parent), "extension": path.suffix.lower(),
            "filetype": ("DLL" if pe.is_dll else "EXE") if pe else "", "owner": ""}
     out = []
-    for m in yara.scan(rs, data, ext):
+    for m in yara.scan(rs, data, ext, timeout=timeout, limits=limits):
         score = m.meta.get("score")
         score = max(0, min(100, score)) if isinstance(score, int) and not isinstance(score, bool) else YARA_SCORE
         where = ", ".join(f"{n} at 0x{off:x}" for n, off, _ in m.strings[:3])
@@ -152,15 +158,28 @@ def _yara_findings(path: Path, data: bytes, pe, rs: "yara.RuleSet") -> list[Find
     return out
 
 
-def _name_heuristics(path: Path, data: bytes) -> list[Finding]:
+def _name_heuristics(path: Path, pe) -> list[Finding]:
     out = []
-    if "‮" in path.name:
+    if RLO in path.name:
         out.append(Finding("Right-to-left override in filename", "classic trick to hide the real extension", 50))
     if DOUBLE_EXT.search(path.name):
         out.append(Finding("Deceptive double extension", path.name, 40))
-    if data.startswith(b"MZ") and path.suffix.lower() not in EXEC_EXTS:
+    if pe is not None and path.suffix.lower() not in EXEC_EXTS:      # a real PE header, not just "MZ" text
         out.append(Finding("Executable disguised by extension",
                            f"PE header inside a '{path.suffix or '(no extension)'}' file", 35))
+    return out
+
+
+def _compiled_stubs(data: bytes) -> list[int]:
+    """Offsets of DOS stubs as a linker writes them: an MZ header in front that points at a PE signature, or the
+    stub's own `.\\r\\r\\n$` ending (a header wiped by a dropper leaves that). The sentence quoted in a text is neither."""
+    out, p = [], data.find(DOS_STUB)
+    while p >= 0:
+        m = data.rfind(b"MZ", max(0, p - 0x100), p)
+        e = int.from_bytes(data[m + 0x3C:m + 0x40], "little") if m >= 0 else -1
+        if (m >= 0 and data[m + e:m + e + 4] == b"PE\0\0") or STUB_END.match(data, p + len(DOS_STUB)):
+            out.append(p)
+        p = data.find(DOS_STUB, p + 1)
     return out
 
 
@@ -169,9 +188,11 @@ def _content_heuristics(data: bytes, res: ScanResult, pe) -> list[Finding]:
     if len(data) >= 4096 and res.entropy >= HIGH_ENTROPY and res.filetype not in COMPRESSED:
         out.append(Finding("High entropy", f"{res.entropy:.2f} bits/byte, likely packed or encrypted", 15))
 
-    stubs = data.count(DOS_STUB)
-    if stubs > 1 or (stubs == 1 and not data.startswith(b"MZ")):
-        out.append(Finding("Embedded executable", f"{stubs} DOS stub(s) inside the file", 25))
+    stubs = _compiled_stubs(data)
+    embedded = stubs[1:] if data.startswith(b"MZ") else stubs     # the file's own header has the first one
+    if embedded:
+        where = ", ".join(f"0x{p:x}" for p in embedded[:3]) + (" ..." if len(embedded) > 3 else "")
+        out.append(Finding("Embedded executable", f"{len(stubs)} DOS stub(s) inside the file, the embedded one(s) at {where}", 25))
 
     if pe is None:
         return out

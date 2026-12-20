@@ -62,6 +62,43 @@ class Strings(unittest.TestCase):
         ''', data), ["rx", "rx_i", "rx_wide"])
 
 
+    def test_long_jumps_and_the_regex_scan_limit(self):
+        """Hex strings with long jumps are chained piece by piece, as YARA does; a regex match is at most 4096 bytes."""
+        data = b"MZ" + b"M" * 300 + b"PE" + b"\x01" * 50 + b"Z" + b"q" * 5000 + b"END ax" + b"x" * 99 + b"b abbcde"
+        self.assertEqual(hits(r'''
+            rule unbounded { strings: $a = { 4D 5A [-] 50 45 [-] 5A } condition: $a and @a[1] == 0 and !a[1] == 355 }
+            rule long_range { strings: $a = { 50 45 [10-400] 5A } condition: $a }
+            rule too_far { strings: $a = { 50 45 [0-300] 45 4E 44 } condition: $a }
+            rule rx_short { strings: $a = /ax*b/ condition: !a[1] == 102 }
+            rule rx_over_limit { strings: $a = /Zq*END/ condition: $a }
+            rule rx_repeated_letter { strings: $a = /ab+cde/ condition: $a }
+        ''', data), ["unbounded", "long_range", "rx_short", "rx_repeated_letter"])
+
+    def test_several_variable_jumps_match_at_every_start(self):
+        self.assertEqual(hits('''
+            rule chained { strings: $a = { 4D [0-3] 4D [1-2] 5A } condition: #a == 5 and @a[3] == 3 and @a[5] == 7 }
+            rule no_match { strings: $a = { 4D [0-1] 4D [0-1] 78 [5-6] 5A } condition: $a }
+        ''', b"xMMM5MZMMxZ"), ["chained"])
+
+    def test_hostile_rules_are_refused_with_a_reason(self):
+        rs = yara.compile_text(r'''
+            rule alt_overlap { strings: $a = /(a|aa)+b/ condition: $a }
+            rule cond_rx { condition: filename matches /(a+)+b/ }
+            rule bad_range { strings: $a = { 4D [5-2] 5A } condition: $a }
+            rule huge_repeat { condition: "x" matches /a{99999999999}/ }
+            rule long_jump_in_alternative { strings: $a = { ( 4D [0-300] 5A | 41 42 ) } condition: $a }
+            rule wide_jumps_in_alternative { strings: $a = { 88 ( 6A | 00 [1-20] 00 [1-20] 03 ) } condition: $a }
+            rule small_jumps_in_alternative { strings: $a = { 88 ( 6A | 00 [1-6] 00 [1-6] 03 ) } condition: $a }
+            rule plain_alternatives { strings: $a = /(\x00|\x01|ab)+c/ condition: $a }
+            rule fixed_counts { condition: filename matches /(\{[0-9A-F]{8}\-([0-9A-F]{4}\-){3}[0-9A-F]{12}\}\.){2}crmlog/ }
+        ''', externals={"filename": ""})
+        self.assertEqual([r.name for r in rs.rules], ["small_jumps_in_alternative", "plain_alternatives", "fixed_counts"])
+        self.assertEqual([s[1] for s in rs.skipped], ["alt_overlap", "cond_rx", "bad_range", "huge_repeat",
+                                                     "long_jump_in_alternative", "wide_jumps_in_alternative"])
+        self.assertIn("over 200", rs.skipped[4][2])
+        self.assertIn("combined lengths", rs.skipped[5][2])
+
+
 class Conditions(unittest.TestCase):
     DATA = b"MZ" + b"\0" * 14 + b"evil evil evil good"
 
@@ -102,6 +139,18 @@ class Conditions(unittest.TestCase):
             rule h { condition: hash.md5(0, 2) == "%s" and hash.crc32(0, filesize) > 0 }
             rule e { condition: math.entropy(2, 14) == 0.0 and math.entropy(0, filesize) > 1 }
         ''' % hashlib.md5(b"MZ").hexdigest(), self.DATA), ["h", "e"])
+
+
+    def test_long_or_chain_and_math_ranges(self):
+        chain = " or ".join(["false"] * 1500 + ["true"])
+        self.assertEqual(hits(f'''
+            import "math"
+            rule long_chain {{ condition: {chain} }}
+            rule negative_offset {{ condition: defined math.count(0x41, -1, 5) }}
+            rule byte_out_of_range {{ condition: defined math.count(300) }}
+            rule ranges {{ condition: math.count(0x41, 1, 3) == 2 and math.count(0x41) == 3 and
+                                     math.entropy(0, 2) == 0.0 and math.mean(0, 3) == 65.0 }}
+        ''', b"AAAB"), ["long_chain", "ranges"])
 
 
 class PeModule(unittest.TestCase):
