@@ -16,19 +16,19 @@ $ kira-scan notepad.exe mavinject.exe ClipUp.exe MRT.exe
 
  kira-scan v0.1.0  ·  4 file(s)  ·  10.67s
 
- • LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
+ LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
      └─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
 
- • LOW         mavinject.exe  score 35  ·  PE executable  ·  entropy 5.40
+ LOW         mavinject.exe  score 35  ·  PE executable  ·  entropy 5.40
      ├─ +30  Remote process injection API chain — VirtualAllocEx, WriteProcessMemory, CreateRemoteThread
      └─ +5   Debugger detection checks — IsDebuggerPresent, NtQueryInformationProcess, OutputDebugString
 
- ⚠ SUSPICIOUS  ClipUp.exe  score 40  ·  PE executable  ·  entropy 7.28
+ SUSPICIOUS  ClipUp.exe  score 40  ·  PE executable  ·  entropy 7.28
      ├─ +15  High entropy — 7.28 bits/byte, likely packed or encrypted
      ├─ +20  High-entropy code section — .text (7.45)
      └─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
 
- ⚠ SUSPICIOUS  MRT.exe  score 45  ·  PE executable  ·  entropy 7.05
+ SUSPICIOUS  MRT.exe  score 45  ·  PE executable  ·  entropy 7.05
      ├─ +25  Embedded executable — 15 DOS stub(s) inside the file
      ├─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
      └─ +15  Autorun registry key (persistence) — \CurrentVersion\Run, \CurrentVersion\RunOnce
@@ -136,15 +136,15 @@ Two of the heuristics were tightened in 0.3.0 so that look-alikes stop counting:
 $ kira-scan mavinject.exe notepad.exe update.ps1 --yara examples/hunting.yar
 kira-scan: 3 YARA rule(s) loaded from 1 file(s)
 
- ⚠ SUSPICIOUS  mavinject.exe  score 55  ·  PE executable  ·  entropy 5.40
+ SUSPICIOUS  mavinject.exe  score 55  ·  PE executable  ·  entropy 5.40
      ├─ +30  Remote process injection API chain — VirtualAllocEx, WriteProcessMemory, CreateRemoteThread
      ├─ +5   Debugger detection checks — IsDebuggerPresent, NtQueryInformationProcess, OutputDebugString
      └─ +20  YARA rule LOLBin_AppV_Injector — signed App-V injector, loads a DLL into any process (T1218.013); $switch at 0x25930, $name at 0x31180
 
- • LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
+ LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
      └─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
 
- ✖ MALICIOUS   update.ps1  score 95  ·  text  ·  entropy 5.06
+ MALICIOUS   update.ps1  score 95  ·  text  ·  entropy 5.06
      ├─ +30  PowerShell download-and-execute pattern — DownloadString, Net.WebClient
      ├─ +5   URL that points straight at an IP address — https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/
      └─ +60  YARA rule PowerShell_Download_Cradle — PowerShell that downloads code and runs it in memory; $dl1 at 0x1f, $run2 at 0x0

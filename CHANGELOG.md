@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+### Output
+- Text output: the verdict symbols (check mark, bullet, warning sign, heavy X) are gone; the verdict word carries
+  the level. JSON output is unchanged.
+
 ## 0.3.0
 
 Hardening release: forged PE headers, hostile YARA rules and crafted inputs can no longer make kira-scan run for

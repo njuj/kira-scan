@@ -9,8 +9,8 @@ from . import __version__
 
 COLORS = {"clean": "32", "low": "36", "suspicious": "33", "malicious": "1;31"}
 
-UNICODE = {"clean": "✔", "low": "•", "suspicious": "⚠", "malicious": "✖", "mid": "├─", "end": "└─", "sep": "·", "dash": "—"}
-ASCII = {"clean": "+", "low": "-", "suspicious": "!", "malicious": "x", "mid": "|-", "end": "`-", "sep": "|", "dash": "-"}
+UNICODE = {"mid": "├─", "end": "└─", "sep": "·", "dash": "—"}
+ASCII = {"mid": "|-", "end": "`-", "sep": "|", "dash": "-"}
 
 
 # C0/C1 controls, zero-width and bidi characters: written as code points, never as literal characters in source
@@ -68,8 +68,7 @@ def render_text(results, elapsed: float, style: Style, glyphs: dict = UNICODE, v
     lines = [style(f" kira-scan v{__version__}", "1;36") + style(f"{sep}{len(results)} file(s){sep}{elapsed:.2f}s", "2"), ""]
     for r in results:
         color = COLORS[r.verdict]
-        badge = f"{g[r.verdict]} {r.verdict.upper():<10}"
-        lines.append(f" {style(badge, color)}  {clean(r.path)}  " +
+        lines.append(f" {style(f'{r.verdict.upper():<10}', color)}  {clean(r.path)}  " +
                      style(f"score {r.score}{sep}{r.filetype}{sep}entropy {r.entropy:.2f}", "2"))
         for i, f in enumerate(r.findings):
             branch = g["end"] if i == len(r.findings) - 1 else g["mid"]
