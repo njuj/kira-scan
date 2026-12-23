@@ -17,7 +17,7 @@ ASCII = {"mid": "|-", "end": "`-", "sep": "|", "dash": "-"}
 # By Unicode category, not a list: controls (C0, C1), format characters (bidi, zero-width, tag characters), line and
 # paragraph separators, lone surrogates. Printable ASCII is never unsafe, so only the rest is looked up.
 _CANDIDATE = re.compile("[^\x20-\x7e]")
-_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs"))
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
 
 
 def _escape(m: re.Match) -> str:
