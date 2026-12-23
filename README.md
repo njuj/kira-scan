@@ -81,6 +81,9 @@ usage error (an unknown flag, `--max-size 0`) is reported by argparse with exit 
   means part of the file was not analysed in full (see [Safety and limits](#safety-and-limits)).
 * **JSON** (`--json`): `{"version", "schema_version": 2, "results": [...]}`. Schema 2 only adds keys: every field of
   0.2.0 is still there with the same meaning, and each result gains `limits` (empty when the analysis is complete).
+  A named path or a file that was not scanned (missing, not a regular file, could not be read) is named on stderr and
+  listed in `skipped` (`[{"path", "reason"}]`, empty when every file was read); the exit code comes from the files
+  that were scanned, or is `3` when none was.
 
 ```bash
 kira-scan build/artifacts -r --no-color || echo "release blocked: scanner verdict $?"

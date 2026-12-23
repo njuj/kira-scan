@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def iter_files(paths: list[Path], recursive: bool):
+def iter_files(paths: list[Path], recursive: bool, skipped: list[dict]):
     for p in paths:
         if p.is_dir():
             # links inside a folder are skipped: scanning a tree must not read (and report on) files outside it
@@ -66,8 +66,10 @@ def iter_files(paths: list[Path], recursive: bool):
             yield p
         elif p.exists():
             print(f"kira-scan: not a regular file (device, FIFO or socket), skipped: {clean(p)}", file=sys.stderr)
+            skipped.append({"path": str(p), "reason": "not a regular file (device, FIFO or socket)"})
         else:
             print(f"kira-scan: no such file or directory: {clean(p)}", file=sys.stderr)
+            skipped.append({"path": str(p), "reason": "no such file or directory"})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,13 +109,14 @@ def _main(argv: list[str] | None) -> int:
         return EXIT_ERROR
 
     start = time.perf_counter()
-    results = []
-    for path in iter_files(args.paths, args.recursive):
+    results, skipped = [], []      # skipped: named in the JSON too, so a pipeline sees what was never scanned
+    for path in iter_files(args.paths, args.recursive, skipped):
         try:
             res = scan_file(path, rules, max_bytes=args.max_size << 20, yara_rules=yara_rules,
                             yara_timeout=args.timeout if args.timeout > 0 else None)
         except OSError as e:
             print(f"kira-scan: {clean(path)}: {e.strerror}", file=sys.stderr)
+            skipped.append({"path": str(path), "reason": e.strerror or type(e).__name__})
             continue
         if args.vt:
             _add_virustotal(res, vt_key)
@@ -122,7 +125,7 @@ def _main(argv: list[str] | None) -> int:
 
     if args.json:
         print(json.dumps({"version": __version__, "schema_version": SCHEMA_VERSION,
-                          "results": [r.to_dict() for r in results]}, indent=2))
+                          "results": [r.to_dict() for r in results], "skipped": skipped}, indent=2))
     else:
         enable_windows_ansi()
         if hasattr(sys.stdout, "reconfigure"):

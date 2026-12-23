@@ -351,6 +351,27 @@ class CommandLine(TempDir, unittest.TestCase):
         self.assertEqual(json.loads(out)["results"][0]["limits"],
                          ["YARA: time limit of 1 s reached, 1 of 1 rule(s) not evaluated"])
 
+    def test_a_path_that_was_not_scanned_is_named_in_the_json(self):
+        # before: only a stderr line, so a pipeline reading the JSON saw the other files and nothing missing
+        good = self.write("a.txt", "hello")
+        locked = self.write("b.txt", "hello")
+        real = cli.scan_file
+        def refuse(path, *a, **k):
+            if path == locked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *a, **k)
+        with mock.patch.object(cli, "scan_file", side_effect=refuse):
+            code, out, err = run_cli(good, locked, self.dir / "nope.txt", "--json")
+        doc = json.loads(out)
+        self.assertEqual(code, 0)                                   # the file that was read decides, as before
+        self.assertEqual([Path(r["path"]).name for r in doc["results"]], ["a.txt"])
+        self.assertEqual([(Path(s["path"]).name, s["reason"]) for s in doc["skipped"]],
+                         [("b.txt", "Permission denied"), ("nope.txt", "no such file or directory")])
+        self.assertIn("b.txt: Permission denied", err)
+        self.assertIn("no such file or directory", err)
+        code, out, _ = run_cli(good, "--json")
+        self.assertEqual(json.loads(out)["skipped"], [])
+
 
 class SourceHygiene(unittest.TestCase):
     def test_no_invisible_or_bidi_characters_in_the_source(self):

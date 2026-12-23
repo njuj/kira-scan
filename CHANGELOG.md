@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Output
+- JSON: a top-level `skipped` list names every path that was not scanned (missing, not a regular file, could not be
+  read), each with a `reason`; it is empty when every file was read. Before, such a path was named on stderr only, so
+  the JSON looked complete. Only a key is added: `schema_version` stays 2, and text output, stderr and exit codes
+  are unchanged.
+
 ## 0.3.1
 
 ### Output
