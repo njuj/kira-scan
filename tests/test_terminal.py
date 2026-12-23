@@ -40,7 +40,7 @@ HOSTILE = [
     ("a\u2065b", r"a\u2065b"),                           # unassigned, inside the bidi block
     ("a\u0378\U00050000b", r"a\u0378\U00050000b"),        # unassigned in Unicode 15.0, 16.0 and 17.0
 ]
-ORDINARY = ["plain ascii ~!@#$%^&*()", "\u0645\u0642\u0647\u0649 \u4e2d\u6587 caf\u00e9 e\u0301", "tab\tshown"  # tab: \x09 here,
+ORDINARY = ["plain ascii ~!@#$%^&*()", "\u0645\u0642\u0647\u0649 \u4e2d\u6587 caf\u00e9 e\u0301", "tab\tshown",  # tab: \x09 here,
             "\U0001f600 emoji", "\u00a0nbsp and \u3000ideographic space"]
 
 
