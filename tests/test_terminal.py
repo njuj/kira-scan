@@ -150,7 +150,7 @@ class UsageError(unittest.TestCase):
         err = io.StringIO()
         with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
             build_parser().parse_args(["x", bad])
-        self.assertEqual(e.exception.code, 2)
+        self.assertEqual(e.exception.code, 3)                       # the error code: 2 means malicious
         self.assertIn("unrecognized arguments: ", err.getvalue())
         self.assertIn("--x" + "".join(s for _, s in HOSTILE), err.getvalue())
         self.assertEqual(raw_unsafe(err.getvalue()), [])

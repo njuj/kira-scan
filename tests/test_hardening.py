@@ -343,6 +343,19 @@ class CommandLine(TempDir, unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main([str(self.write("a.txt", "x")), "--max-size", "-1"])
 
+    def test_a_usage_error_exits_with_the_error_code(self):
+        # before: argparse's 2, which is kira-scan's "malicious"
+        a = str(self.write("a.txt", "x"))
+        for args in ([a, "--bogus"], [a, "--max-size", "0"], []):
+            err = io.StringIO()
+            with self.subTest(args=args), redirect_stderr(err), self.assertRaises(SystemExit) as e:
+                cli.main(args)
+            self.assertEqual(e.exception.code, cli.EXIT_ERROR)
+            self.assertIn("usage:", err.getvalue())
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
+            cli.main(["--version"])
+        self.assertEqual(e.exception.code, 0)
+
     def test_yara_timeout_flag_reaches_the_scan(self):
         rules = self.write("loop.yar", "rule loop { condition: for any i in (0..100000000) : (i == -1) }")
         started = time.monotonic()

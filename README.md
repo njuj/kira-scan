@@ -75,7 +75,8 @@ VT_API_KEY=... kira-scan sample.exe --vt # reputation lookup
 **Exit codes** are built for pipelines: `0` clean/low · `1` suspicious · `2` malicious · `3` error (a rule or YARA file that
 cannot be loaded, `--vt` without `VT_API_KEY`, no file scanned, or an unexpected error: its traceback, escaped,
 on stderr). A command-line
-usage error (an unknown flag, `--max-size 0`) is reported by argparse with exit code `2`.
+usage error (an unknown flag, `--max-size 0`) also exits `3`; before this version argparse's `2` made it look like
+a malicious verdict.
 
 ### Output formats
 

@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Changed
+- **Breaking for scripts that read the exit code:** a command-line usage error (an unknown flag, `--max-size 0`)
+  exits `3`, the error code, instead of argparse's `2`, which reads as malicious. The message is argparse's, as before.
 - **Breaking for scripts that read the exit code:** an unexpected error ended with Python's exit code 1, which reads
   as suspicious. It now exits `3`, the error code, with the traceback (escaped) on stderr.
 

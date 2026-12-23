@@ -33,6 +33,9 @@ class _Parser(argparse.ArgumentParser):
     def error(self, message):
         super().error(clean(message))     # argparse quotes the offending argument (a file name can start with -)
 
+    def exit(self, status=0, message=None):
+        super().exit(EXIT_ERROR if status == 2 else status, message)   # argparse's 2 would read as malicious
+
 
 def build_parser() -> argparse.ArgumentParser:
     ap = _Parser(
