@@ -72,7 +72,9 @@ kira-scan big.bin --yara rules/ --timeout 900       # more time for YARA per fil
 VT_API_KEY=... kira-scan sample.exe --vt # reputation lookup
 ```
 
-**Exit codes** are built for pipelines: `0` clean/low · `1` suspicious · `2` malicious · `3` error. A command-line
+**Exit codes** are built for pipelines: `0` clean/low · `1` suspicious · `2` malicious · `3` error (a rule or YARA file that
+cannot be loaded, `--vt` without `VT_API_KEY`, no file scanned, or an unexpected error: its traceback, escaped,
+on stderr). A command-line
 usage error (an unknown flag, `--max-size 0`) is reported by argparse with exit code `2`.
 
 ### Output formats
@@ -176,6 +178,9 @@ The real `yara64` 4.6 gives the same three matches at the same offsets on these 
 * **Terminal safety.** Text that comes from a sample, a file name or a rule (paths, section names, rule descriptions,
   IOCs, limits) is printed with control, bidi and zero-width characters escaped (`\x1b`, `\u202e`), so a file cannot
   move the cursor, hide a line, retitle the terminal or reverse a name. JSON output escapes them as JSON does.
+  Escaping goes by Unicode category: every control, format (bidi, zero-width, tag characters), line or paragraph
+  separator, lone surrogate and code point unassigned in the running Python's Unicode; private-use characters are
+  not escaped.
 * **Bounded work per file:**
 
   | What | Bound |
