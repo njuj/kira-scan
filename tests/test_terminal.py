@@ -135,7 +135,7 @@ class UnexpectedError(unittest.TestCase):
             err = io.StringIO()
             with mock.patch("kirascan.cli.scan_file", side_effect=RuntimeError("boom " + bad)), redirect_stderr(err):
                 code = cli.main([str(p)])
-        self.assertEqual(code, 1)                                    # as an uncaught exception
+        self.assertEqual(code, 3)                    # the tool's own error code: 1 means suspicious
         self.assertTrue(err.getvalue().startswith("Traceback (most recent call last):"))
         self.assertIn("\nRuntimeError: boom " + shown + "\n", err.getvalue())
         self.assertEqual(raw_unsafe(err.getvalue()), [])

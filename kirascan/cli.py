@@ -68,10 +68,10 @@ def iter_files(paths: list[Path], recursive: bool):
 def main(argv: list[str] | None = None) -> int:
     try:
         return _main(argv)
-    except Exception:  # noqa: BLE001 - a bug: Python's own traceback and exit code 1, escaped (it can quote the input)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input); EXIT_ERROR, as 1 means suspicious
         for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
             print(clean(line), file=sys.stderr)
-        return 1
+        return EXIT_ERROR
 
 
 def _main(argv: list[str] | None) -> int:
