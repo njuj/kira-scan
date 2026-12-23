@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import __version__, virustotal, yara
@@ -65,6 +66,15 @@ def iter_files(paths: list[Path], recursive: bool):
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's own traceback and exit code 1, escaped (it can quote the input)
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(clean(line), file=sys.stderr)
+        return 1
+
+
+def _main(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     try:
         rules = [] if args.no_builtin else load_builtin()
