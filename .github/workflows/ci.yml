@@ -33,6 +33,8 @@ jobs:
       - name: unit tests
         run: python -m unittest discover -s tests -v
       - name: smoke test the installed CLI
+        # bash, not the Windows default pwsh: pwsh fails a step only on its last command's exit code
+        shell: bash
         run: |
           pip install .
           kira-scan --version
