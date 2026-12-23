@@ -41,7 +41,8 @@ class ReproTimestamp(unittest.TestCase):
         d = pe.to_dict()
         self.assertIsNone(d["compiled"])
         self.assertEqual(d["timestamp"], STAMP)                       # the raw value stays available
-        self.assertIn("build hash", d["timestamp_kind"])
+        # observed (the entry) and inferred (what the format says it means) kept apart: the file controls the entry
+        self.assertEqual(d["timestamp_kind"], "REPRO debug entry present: per the PE format a build hash, not a time")
 
     def test_without_a_repro_entry_the_output_is_unchanged(self):
         for data in (pe_with_debug([2]), make_pe([(".text", RX, b"\xc3" * 32)], timestamp=STAMP)):

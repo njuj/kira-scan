@@ -31,6 +31,8 @@ MAX_FUNCS = 4096
 MAX_IMPORTS = 32768   # all DLLs together; a real import table is far smaller
 MAX_DEBUG_ENTRIES = 64   # a real debug directory has a handful
 DEBUG_TYPE_REPRO = 16    # IMAGE_DEBUG_TYPE_REPRO: the COFF TimeDateStamp is a hash of the build, not a time
+# what was seen (the entry, which the file itself controls) apart from what the PE format says it means
+KIND_REPRO = "REPRO debug entry present: per the PE format a build hash, not a time"
 
 
 @dataclass
@@ -86,7 +88,7 @@ class PEInfo:
             return str(self.timestamp)
 
     def to_dict(self) -> dict:
-        repro = {"timestamp": self.timestamp, "timestamp_kind": "build hash (reproducible build), not a time"}
+        repro = {"timestamp": self.timestamp, "timestamp_kind": KIND_REPRO}
         return {
             "machine": self.machine,
             "compiled": self.compiled,
