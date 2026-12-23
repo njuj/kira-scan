@@ -141,5 +141,20 @@ class UnexpectedError(unittest.TestCase):
         self.assertEqual(raw_unsafe(err.getvalue()), [])
 
 
+class UsageError(unittest.TestCase):
+    def test_the_argument_argparse_quotes_back_is_escaped(self):
+        # argparse repeats an unknown option in its error; a file name can start with - (tool * in a folder)
+        import contextlib, io
+        from kirascan.cli import build_parser
+        bad = "--x" + "".join(raw for raw, _ in HOSTILE)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as e:
+            build_parser().parse_args(["x", bad])
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn("unrecognized arguments: ", err.getvalue())
+        self.assertIn("--x" + "".join(s for _, s in HOSTILE), err.getvalue())
+        self.assertEqual(raw_unsafe(err.getvalue()), [])
+
+
 if __name__ == "__main__":
     unittest.main()

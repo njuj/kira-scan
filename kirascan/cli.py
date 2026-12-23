@@ -29,8 +29,13 @@ def _at_least(kind, low, inclusive=False):
     return parse
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(clean(message))     # argparse quotes the offending argument (a file name can start with -)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="kira-scan",
         description="Zero-dependency static malware triage: hashes, entropy, PE anomalies, IOCs and signature rules.")
     ap.add_argument("paths", nargs="+", type=Path, help="files or directories to scan")
