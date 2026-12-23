@@ -30,6 +30,11 @@
   the JSON looked complete. Only a key is added: `schema_version` stays 2, and text output, stderr and exit codes
   are unchanged.
 
+### Tests
+- `test_dot_star_is_bounded_by_the_scan_limit` (10 s) and `test_several_short_jumps_are_linear` (5 s) measure this
+  process's CPU time (`time.process_time`) instead of wall-clock time, with the same limits: on a loaded machine
+  they failed although the scan was as fast as ever. The slow code they guard, put back, still fails them.
+
 ## 0.3.1
 
 ### Output

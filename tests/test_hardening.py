@@ -183,11 +183,11 @@ class YaraHostileRules(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_several_short_jumps_are_linear(self):
-        started = time.perf_counter()
+        started = time.process_time()      # this process's CPU time: a loaded machine does not count against it
         found = self.scan("rule j { strings: $a = { 4D [0-200] 4D [0-200] 4D [0-200] 4D 5A } condition: $a }", b"M" * (64 << 10))
         # many short windows for the next piece, which never comes: each must not be searched to the end of the file
         found += self.scan("rule w { strings: $a = { 4D [0-1] 2E [0-1] 5A } condition: $a }", b"M........." * 50_000)
-        self.assertLess(time.perf_counter() - started, 5)             # 2 such jumps over 4 KB took 2 s, 3 over 100 s
+        self.assertLess(time.process_time() - started, 5)             # 2 such jumps over 4 KB took 2 s, 3 over 100 s
         self.assertEqual(found, [])
 
     def test_common_bytes_are_only_searched_where_the_chain_allows(self):
@@ -202,9 +202,9 @@ class YaraHostileRules(unittest.TestCase):
         self.assertEqual([m.rule for m in yara.scan(rs, data)], ["j"])
 
     def test_dot_star_is_bounded_by_the_scan_limit(self):
-        started = time.perf_counter()
+        started = time.process_time()      # this process's CPU time: a loaded machine does not count against it
         found = self.scan(r"rule d { strings: $a = /abc.*xyz/s condition: $a }", b"xyz" + b"abc" * (400 << 10))
-        self.assertLess(time.perf_counter() - started, 10)
+        self.assertLess(time.process_time() - started, 10)
         self.assertEqual(found, [])
 
     def test_big_files_skip_the_gram_index(self):
