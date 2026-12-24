@@ -183,11 +183,11 @@ class YaraHostileRules(unittest.TestCase):
         self.assertEqual(found, [])
 
     def test_several_short_jumps_are_linear(self):
-        started = time.perf_counter()
+        started = time.process_time()      # this process's CPU time: a loaded machine does not count against it
         found = self.scan("rule j { strings: $a = { 4D [0-200] 4D [0-200] 4D [0-200] 4D 5A } condition: $a }", b"M" * (64 << 10))
         # many short windows for the next piece, which never comes: each must not be searched to the end of the file
         found += self.scan("rule w { strings: $a = { 4D [0-1] 2E [0-1] 5A } condition: $a }", b"M........." * 50_000)
-        self.assertLess(time.perf_counter() - started, 5)             # 2 such jumps over 4 KB took 2 s, 3 over 100 s
+        self.assertLess(time.process_time() - started, 5)             # 2 such jumps over 4 KB took 2 s, 3 over 100 s
         self.assertEqual(found, [])
 
     def test_common_bytes_are_only_searched_where_the_chain_allows(self):
@@ -202,9 +202,9 @@ class YaraHostileRules(unittest.TestCase):
         self.assertEqual([m.rule for m in yara.scan(rs, data)], ["j"])
 
     def test_dot_star_is_bounded_by_the_scan_limit(self):
-        started = time.perf_counter()
+        started = time.process_time()      # this process's CPU time: a loaded machine does not count against it
         found = self.scan(r"rule d { strings: $a = /abc.*xyz/s condition: $a }", b"xyz" + b"abc" * (400 << 10))
-        self.assertLess(time.perf_counter() - started, 10)
+        self.assertLess(time.process_time() - started, 10)
         self.assertEqual(found, [])
 
     def test_big_files_skip_the_gram_index(self):
@@ -343,6 +343,19 @@ class CommandLine(TempDir, unittest.TestCase):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             cli.main([str(self.write("a.txt", "x")), "--max-size", "-1"])
 
+    def test_a_usage_error_exits_with_the_error_code(self):
+        # before: argparse's 2, which is kira-scan's "malicious"
+        a = str(self.write("a.txt", "x"))
+        for args in ([a, "--bogus"], [a, "--max-size", "0"], []):
+            err = io.StringIO()
+            with self.subTest(args=args), redirect_stderr(err), self.assertRaises(SystemExit) as e:
+                cli.main(args)
+            self.assertEqual(e.exception.code, cli.EXIT_ERROR)
+            self.assertIn("usage:", err.getvalue())
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
+            cli.main(["--version"])
+        self.assertEqual(e.exception.code, 0)
+
     def test_yara_timeout_flag_reaches_the_scan(self):
         rules = self.write("loop.yar", "rule loop { condition: for any i in (0..100000000) : (i == -1) }")
         started = time.monotonic()
@@ -350,6 +363,27 @@ class CommandLine(TempDir, unittest.TestCase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(json.loads(out)["results"][0]["limits"],
                          ["YARA: time limit of 1 s reached, 1 of 1 rule(s) not evaluated"])
+
+    def test_a_path_that_was_not_scanned_is_named_in_the_json(self):
+        # before: only a stderr line, so a pipeline reading the JSON saw the other files and nothing missing
+        good = self.write("a.txt", "hello")
+        locked = self.write("b.txt", "hello")
+        real = cli.scan_file
+        def refuse(path, *a, **k):
+            if path == locked:
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *a, **k)
+        with mock.patch.object(cli, "scan_file", side_effect=refuse):
+            code, out, err = run_cli(good, locked, self.dir / "nope.txt", "--json")
+        doc = json.loads(out)
+        self.assertEqual(code, 0)                                   # the file that was read decides, as before
+        self.assertEqual([Path(r["path"]).name for r in doc["results"]], ["a.txt"])
+        self.assertEqual([(Path(s["path"]).name, s["reason"]) for s in doc["skipped"]],
+                         [("b.txt", "Permission denied"), ("nope.txt", "no such file or directory")])
+        self.assertIn("b.txt: Permission denied", err)
+        self.assertIn("no such file or directory", err)
+        code, out, _ = run_cli(good, "--json")
+        self.assertEqual(json.loads(out)["skipped"], [])
 
 
 class SourceHygiene(unittest.TestCase):

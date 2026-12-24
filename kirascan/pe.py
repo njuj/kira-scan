@@ -29,6 +29,10 @@ MAX_SECTIONS = 96
 MAX_DLLS = 512
 MAX_FUNCS = 4096
 MAX_IMPORTS = 32768   # all DLLs together; a real import table is far smaller
+MAX_DEBUG_ENTRIES = 64   # a real debug directory has a handful
+DEBUG_TYPE_REPRO = 16    # IMAGE_DEBUG_TYPE_REPRO: the COFF TimeDateStamp is a hash of the build, not a time
+# what was seen (the entry, which the file itself controls) apart from what the PE format says it means
+KIND_REPRO = "REPRO debug entry present: per the PE format a build hash, not a time"
 
 
 @dataclass
@@ -66,6 +70,7 @@ class PEInfo:
     exports: list[str] = field(default_factory=list)
     import_pairs: list[tuple] = field(default_factory=list)   # (dll, function name or ordinal), in file order
     limits: list[str] = field(default_factory=list)            # tables that were cut short: the parse is incomplete
+    repro: bool = False                                        # reproducible build: `timestamp` is a hash
 
     @property
     def used_imports(self) -> list[str]:
@@ -74,16 +79,20 @@ class PEInfo:
         return [name for name in self.imports if name not in exported]
 
     @property
-    def compiled(self) -> str:
+    def compiled(self) -> str | None:
+        if self.repro:
+            return None
         try:
             return datetime.fromtimestamp(self.timestamp, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         except (OverflowError, OSError, ValueError):
             return str(self.timestamp)
 
     def to_dict(self) -> dict:
+        repro = {"timestamp": self.timestamp, "timestamp_kind": KIND_REPRO}
         return {
             "machine": self.machine,
             "compiled": self.compiled,
+            **(repro if self.repro else {}),
             "is_dll": self.is_dll,
             "sections": [
                 {"name": s.name, "raw_size": s.raw_size, "entropy": round(s.entropy, 3), "flags": s.flags}
@@ -122,7 +131,7 @@ def parse_pe(data: bytes, counts: ByteCounts | None = None) -> PEInfo | None:
     info = PEInfo(MACHINES.get(machine, hex(machine)), timestamp, bool(chars & FILE_DLL), sections)
     if nsections > MAX_SECTIONS:
         _note(info, f"section table: {nsections} sections declared, the first {MAX_SECTIONS} read")
-    for parse in (_parse_imports, _parse_exports):
+    for parse in (_parse_imports, _parse_exports, _parse_debug):
         try:
             parse(data, opt, opt_size, info)
         except struct.error:
@@ -165,6 +174,22 @@ def _data_directory(data: bytes, opt: int, opt_size: int, index: int) -> tuple[i
     if entry + 8 > opt + opt_size or struct.unpack_from("<I", data, count_off)[0] <= index:
         return 0, plus
     return struct.unpack_from("<I", data, entry)[0], plus
+
+
+def _parse_debug(data: bytes, opt: int, opt_size: int, info: PEInfo) -> None:
+    """Sets info.repro when the debug directory has a REPRO entry (MSVC /Brepro and other reproducible linkers)."""
+    rva, plus = _data_directory(data, opt, opt_size, 6)
+    directory = _rva_to_offset(info.sections, rva) if rva else None
+    if directory is None:
+        return
+    size = struct.unpack_from("<I", data, (opt + 112 if plus else opt + 96) + 6 * 8 + 4)[0]
+    count = size // 28                                         # IMAGE_DEBUG_DIRECTORY entries
+    if count > MAX_DEBUG_ENTRIES:
+        _note(info, f"debug directory: {count} entries declared, the first {MAX_DEBUG_ENTRIES} read")
+    for i in range(min(count, MAX_DEBUG_ENTRIES)):
+        if struct.unpack_from("<I", data, directory + i * 28 + 12)[0] == DEBUG_TYPE_REPRO:
+            info.repro = True
+            return
 
 
 def _parse_exports(data: bytes, opt: int, opt_size: int, info: PEInfo) -> None:

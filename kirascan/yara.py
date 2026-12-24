@@ -57,7 +57,7 @@ ALT_REPEAT = re.compile(r"\(((?:[^()\\]|\\.)*\|(?:[^()\\]|\\.)*)\)[+*{]")
 STR_MODS = {"nocase", "wide", "ascii", "fullword", "private", "xor", "base64", "base64wide"}
 
 
-# ── reading the source ─────────────────────────────────────────────────────────
+# reading the source
 
 class _Src:
     KEYWORDS_END = re.compile(r"[A-Za-z0-9_]")
@@ -155,7 +155,7 @@ class _Src:
         return pattern, s[i + 1:j]
 
 
-# ── strings ───────────────────────────────────────────────────────────────────
+# strings
 
 def _hex_to_regex(body: str) -> tuple[list, bytes]:
     """A YARA hex string as bytes regexes, plus its longest fixed run (a cheap pre-check).
@@ -579,7 +579,7 @@ def _int(v: str) -> int:
     return int(v[2:], 16) if v[:2] in ("0x", "0X") else int(v[2:], 8) if v[:2] == "0o" else int(v, 10)
 
 
-# ── conditions: parsed into nested tuples ─────────────────────────────────────
+# conditions: parsed into nested tuples
 
 _TOKEN = re.compile(r"""
     (?P<num>0x[0-9A-Fa-f]+|0o[0-7]+|\d+(?:\.\d+)?(?:KB|MB)?)
@@ -941,7 +941,7 @@ def _check_module_path(src, node):
             src.err(f"{node[1]}.{top} is not supported")
 
 
-# ── rules ─────────────────────────────────────────────────────────────────────
+# rules
 
 @dataclass
 class YaraRule:
@@ -1065,7 +1065,7 @@ def load_rules(paths, externals: dict | None = None) -> RuleSet:
     return rs
 
 
-# ── evaluation ────────────────────────────────────────────────────────────────
+# evaluation
 
 class _Timeout(Exception):
     """The time given to one file's scan ran out."""
@@ -1298,7 +1298,7 @@ def _iterate(it, ctx, rule, env):
     return v if isinstance(v, list) else UNDEF
 
 
-# ── modules ───────────────────────────────────────────────────────────────────
+# modules
 
 _WS2_32 = {1: "accept", 2: "bind", 3: "closesocket", 4: "connect", 5: "getpeername", 6: "getsockname", 7: "getsockopt",
            8: "htonl", 9: "htons", 10: "ioctlsocket", 11: "inet_addr", 12: "inet_ntoa", 13: "listen", 14: "ntohl",

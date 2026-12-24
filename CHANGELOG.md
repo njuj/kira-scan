@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- **Breaking for scripts that read the exit code:** a command-line usage error (an unknown flag, `--max-size 0`)
+  exits `3`, the error code, instead of argparse's `2`, which reads as malicious. The message is argparse's, as before.
+- **Breaking for scripts that read the exit code:** an unexpected error ended with Python's exit code 1, which reads
+  as suspicious. It now exits `3`, the error code, with the traceback (escaped) on stderr.
+
+### Security
+- Text from a sample, a file name or a rule (paths, section names, rule descriptions, IOCs, limits) is escaped for
+  the terminal by Unicode category, not by a list of ranges: every control (Cc), format (Cf: bidi marks, zero-width
+  and tag characters, U+00AD, U+061C), line or paragraph separator (Zl, Zp), lone surrogate (Cs) and code point
+  unassigned in the running Python's Unicode (Cn) is shown as `\xNN`, `\uNNNN` or `\UNNNNNNNN`. Before, among
+  others, tag characters, U+00AD, U+061C, lone surrogates and unassigned code points reached the terminal raw.
+  Private-use characters stay as they are; JSON output is unchanged.
+- An unexpected error (a bug) printed Python's traceback raw, and a traceback can quote the input. Every line of it
+  is now escaped the same way.
+- A usage error repeated the offending argument raw (`unrecognized arguments: ...`), and a file name can start with
+  `-`. The message is now escaped; argparse's wording and exit code 2 are unchanged.
+
+### Output
+- JSON: for a PE whose debug directory has a REPRO entry (a reproducible build), `pe.compiled` is `null`, because
+  the PE format makes the timestamp a build hash, not a time. The raw value is in `timestamp`, and `timestamp_kind`
+  says that the entry was present and what the format says it means. The entry is part of the file, so a crafted PE
+  can add one; the raw value stays. Without a REPRO entry the output is as before.
+- JSON: a top-level `skipped` list names every path that was not scanned (missing, not a regular file, could not be
+  read), each with a `reason`; it is empty when every file was read. Before, such a path was named on stderr only, so
+  the JSON looked complete. Only a key is added: `schema_version` stays 2, and text output, stderr and exit codes
+  are unchanged.
+
+### Tests
+- `test_dot_star_is_bounded_by_the_scan_limit` (10 s) and `test_several_short_jumps_are_linear` (5 s) measure this
+  process's CPU time (`time.process_time`) instead of wall-clock time, with the same limits: on a loaded machine
+  they failed although the scan was as fast as ever. The slow code they guard, put back, still fails them.
+
+## 0.3.1
+
+### Output
+- Text output: the verdict symbols (check mark, bullet, warning sign, heavy X) are gone; the verdict word carries
+  the level. JSON output is unchanged.
+
 ## 0.3.0
 
 Hardening release: forged PE headers, hostile YARA rules and crafted inputs can no longer make kira-scan run for

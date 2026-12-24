@@ -4,25 +4,35 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 
 from . import __version__
 
 COLORS = {"clean": "32", "low": "36", "suspicious": "33", "malicious": "1;31"}
 
-UNICODE = {"clean": "✔", "low": "•", "suspicious": "⚠", "malicious": "✖", "mid": "├─", "end": "└─", "sep": "·", "dash": "—"}
-ASCII = {"clean": "+", "low": "-", "suspicious": "!", "malicious": "x", "mid": "|-", "end": "`-", "sep": "|", "dash": "-"}
+UNICODE = {"mid": "├─", "end": "└─", "sep": "·", "dash": "—"}
+ASCII = {"mid": "|-", "end": "`-", "sep": "|", "dash": "-"}
 
 
-# C0/C1 controls, zero-width and bidi characters: written as code points, never as literal characters in source
-_UNSAFE_RANGES = [(0x00, 0x1F), (0x7F, 0x9F), (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x206F), (0xFEFF, 0xFEFF)]
-_UNSAFE = re.compile("[" + "".join(f"{chr(92)}U{a:08x}-{chr(92)}U{b:08x}" for a, b in _UNSAFE_RANGES) + "]")
+# By Unicode category, not a list: controls (C0, C1), format characters (bidi, zero-width, tag characters), line and
+# paragraph separators, lone surrogates. Printable ASCII is never unsafe, so only the rest is looked up.
+_CANDIDATE = re.compile("[^\x20-\x7e]")
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))   # Cn: unassigned in this Python's Unicode
+
+
+def _escape(m: re.Match) -> str:
+    c = m.group()
+    if unicodedata.category(c) not in _UNSAFE:
+        return c
+    n = ord(c)
+    return f"{chr(92)}x{n:02x}" if n < 0x100 else f"{chr(92)}u{n:04x}" if n < 0x10000 else f"{chr(92)}U{n:08x}"
 
 
 def clean(text) -> str:
     """Text from a sample, a file name or a rule, safe to print: a control, bidi or invisible character is shown as
-    an escape (\\x1b, \\u202e), so it cannot move the cursor, hide a line, retitle the terminal or reverse a name."""
-    return _UNSAFE.sub(lambda m: f"{chr(92)}x{ord(m.group()):02x}" if ord(m.group()) < 0x100
-                       else f"{chr(92)}u{ord(m.group()):04x}", str(text))
+    an escape (\\x1b, \\u202e, \\U000e0041), so it cannot move the cursor, hide a line, retitle the terminal or
+    reverse a name."""
+    return _CANDIDATE.sub(_escape, str(text))
 
 
 class Style:
@@ -68,8 +78,7 @@ def render_text(results, elapsed: float, style: Style, glyphs: dict = UNICODE, v
     lines = [style(f" kira-scan v{__version__}", "1;36") + style(f"{sep}{len(results)} file(s){sep}{elapsed:.2f}s", "2"), ""]
     for r in results:
         color = COLORS[r.verdict]
-        badge = f"{g[r.verdict]} {r.verdict.upper():<10}"
-        lines.append(f" {style(badge, color)}  {clean(r.path)}  " +
+        lines.append(f" {style(f'{r.verdict.upper():<10}', color)}  {clean(r.path)}  " +
                      style(f"score {r.score}{sep}{r.filetype}{sep}entropy {r.entropy:.2f}", "2"))
         for i, f in enumerate(r.findings):
             branch = g["end"] if i == len(r.findings) - 1 else g["mid"]

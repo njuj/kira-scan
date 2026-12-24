@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 from . import __version__, virustotal, yara
@@ -28,8 +29,16 @@ def _at_least(kind, low, inclusive=False):
     return parse
 
 
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(clean(message))     # argparse quotes the offending argument (a file name can start with -)
+
+    def exit(self, status=0, message=None):
+        super().exit(EXIT_ERROR if status == 2 else status, message)   # argparse's 2 would read as malicious
+
+
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(
+    ap = _Parser(
         prog="kira-scan",
         description="Zero-dependency static malware triage: hashes, entropy, PE anomalies, IOCs and signature rules.")
     ap.add_argument("paths", nargs="+", type=Path, help="files or directories to scan")
@@ -51,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def iter_files(paths: list[Path], recursive: bool):
+def iter_files(paths: list[Path], recursive: bool, skipped: list[dict]):
     for p in paths:
         if p.is_dir():
             # links inside a folder are skipped: scanning a tree must not read (and report on) files outside it
@@ -60,11 +69,22 @@ def iter_files(paths: list[Path], recursive: bool):
             yield p
         elif p.exists():
             print(f"kira-scan: not a regular file (device, FIFO or socket), skipped: {clean(p)}", file=sys.stderr)
+            skipped.append({"path": str(p), "reason": "not a regular file (device, FIFO or socket)"})
         else:
             print(f"kira-scan: no such file or directory: {clean(p)}", file=sys.stderr)
+            skipped.append({"path": str(p), "reason": "no such file or directory"})
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote the input); EXIT_ERROR, as 1 means suspicious
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(clean(line), file=sys.stderr)
+        return EXIT_ERROR
+
+
+def _main(argv: list[str] | None) -> int:
     args = build_parser().parse_args(argv)
     try:
         rules = [] if args.no_builtin else load_builtin()
@@ -92,13 +112,14 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_ERROR
 
     start = time.perf_counter()
-    results = []
-    for path in iter_files(args.paths, args.recursive):
+    results, skipped = [], []      # skipped: named in the JSON too, so a pipeline sees what was never scanned
+    for path in iter_files(args.paths, args.recursive, skipped):
         try:
             res = scan_file(path, rules, max_bytes=args.max_size << 20, yara_rules=yara_rules,
                             yara_timeout=args.timeout if args.timeout > 0 else None)
         except OSError as e:
             print(f"kira-scan: {clean(path)}: {e.strerror}", file=sys.stderr)
+            skipped.append({"path": str(path), "reason": e.strerror or type(e).__name__})
             continue
         if args.vt:
             _add_virustotal(res, vt_key)
@@ -107,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json:
         print(json.dumps({"version": __version__, "schema_version": SCHEMA_VERSION,
-                          "results": [r.to_dict() for r in results]}, indent=2))
+                          "results": [r.to_dict() for r in results], "skipped": skipped}, indent=2))
     else:
         enable_windows_ansi()
         if hasattr(sys.stdout, "reconfigure"):

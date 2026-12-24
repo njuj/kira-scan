@@ -16,19 +16,19 @@ $ kira-scan notepad.exe mavinject.exe ClipUp.exe MRT.exe
 
  kira-scan v0.1.0  ·  4 file(s)  ·  10.67s
 
- • LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
+ LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
      └─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
 
- • LOW         mavinject.exe  score 35  ·  PE executable  ·  entropy 5.40
+ LOW         mavinject.exe  score 35  ·  PE executable  ·  entropy 5.40
      ├─ +30  Remote process injection API chain — VirtualAllocEx, WriteProcessMemory, CreateRemoteThread
      └─ +5   Debugger detection checks — IsDebuggerPresent, NtQueryInformationProcess, OutputDebugString
 
- ⚠ SUSPICIOUS  ClipUp.exe  score 40  ·  PE executable  ·  entropy 7.28
+ SUSPICIOUS  ClipUp.exe  score 40  ·  PE executable  ·  entropy 7.28
      ├─ +15  High entropy — 7.28 bits/byte, likely packed or encrypted
      ├─ +20  High-entropy code section — .text (7.45)
      └─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
 
- ⚠ SUSPICIOUS  MRT.exe  score 45  ·  PE executable  ·  entropy 7.05
+ SUSPICIOUS  MRT.exe  score 45  ·  PE executable  ·  entropy 7.05
      ├─ +25  Embedded executable — 15 DOS stub(s) inside the file
      ├─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
      └─ +15  Autorun registry key (persistence) — \CurrentVersion\Run, \CurrentVersion\RunOnce
@@ -72,8 +72,11 @@ kira-scan big.bin --yara rules/ --timeout 900       # more time for YARA per fil
 VT_API_KEY=... kira-scan sample.exe --vt # reputation lookup
 ```
 
-**Exit codes** are built for pipelines: `0` clean/low · `1` suspicious · `2` malicious · `3` error. A command-line
-usage error (an unknown flag, `--max-size 0`) is reported by argparse with exit code `2`.
+**Exit codes** are built for pipelines: `0` clean/low · `1` suspicious · `2` malicious · `3` error (a rule or YARA file that
+cannot be loaded, `--vt` without `VT_API_KEY`, no file scanned, or an unexpected error: its traceback, escaped,
+on stderr). A command-line
+usage error (an unknown flag, `--max-size 0`) also exits `3`; before this version argparse's `2` made it look like
+a malicious verdict.
 
 ### Output formats
 
@@ -81,6 +84,9 @@ usage error (an unknown flag, `--max-size 0`) is reported by argparse with exit 
   means part of the file was not analysed in full (see [Safety and limits](#safety-and-limits)).
 * **JSON** (`--json`): `{"version", "schema_version": 2, "results": [...]}`. Schema 2 only adds keys: every field of
   0.2.0 is still there with the same meaning, and each result gains `limits` (empty when the analysis is complete).
+  A named path or a file that was not scanned (missing, not a regular file, could not be read) is named on stderr and
+  listed in `skipped` (`[{"path", "reason"}]`, empty when every file was read); the exit code comes from the files
+  that were scanned, or is `3` when none was.
 
 ```bash
 kira-scan build/artifacts -r --no-color || echo "release blocked: scanner verdict $?"
@@ -103,7 +109,7 @@ Behavior weight is **capped at 60**, so capabilities alone can make a file *susp
 Two design decisions that came out of testing against a real `System32`:
 
 * **API rules read the import table, minus re-exports.** A naive string match flags `kernel32.dll` as an injector, because it *exports* `VirtualAllocEx`. Matching only what a binary imports and does not re-export makes `kernel32.dll` come out clean. Matching is also name-boundary aware: `SetWindowsHookEx` matches `SetWindowsHookExW`, but `GetAsyncKeyState` does not match `NtUserGetAsyncKeyState`.
-* **No "compile timestamp in the future" check.** Reproducible builds (`/Brepro`) store a content hash in that field, which is why `explorer.exe` claims it was compiled in 2102.
+* **No "compile timestamp in the future" check.** Reproducible builds (`/Brepro`) store a content hash in that field, which is why `explorer.exe` claims it was compiled in 2102. For the same reason the JSON report gives `"compiled": null` for a PE whose debug directory has a REPRO entry, with the raw value in `timestamp` and `timestamp_kind` saying that the entry is present and that the PE format makes the field a build hash. The entry is part of the file, so a crafted PE can add one to hide its date: the raw value stays in the report.
 
 Result on 699 Windows 11 binaries (every `System32\*.exe` and `System32\k*.dll`, including `kernel32`, `kernelbase` and the keyboard-layout DLLs, plus `user32.dll` and `explorer.exe`): **0 malicious, 2 suspicious** (the two above). Most of the 10 s in the demo goes on `MRT.exe`, which is a 230 MB file; kira-scan analyses the first 32 MB by default and streams the hashes over the whole file.
 
@@ -136,15 +142,15 @@ Two of the heuristics were tightened in 0.3.0 so that look-alikes stop counting:
 $ kira-scan mavinject.exe notepad.exe update.ps1 --yara examples/hunting.yar
 kira-scan: 3 YARA rule(s) loaded from 1 file(s)
 
- ⚠ SUSPICIOUS  mavinject.exe  score 55  ·  PE executable  ·  entropy 5.40
+ SUSPICIOUS  mavinject.exe  score 55  ·  PE executable  ·  entropy 5.40
      ├─ +30  Remote process injection API chain — VirtualAllocEx, WriteProcessMemory, CreateRemoteThread
      ├─ +5   Debugger detection checks — IsDebuggerPresent, NtQueryInformationProcess, OutputDebugString
      └─ +20  YARA rule LOLBin_AppV_Injector — signed App-V injector, loads a DLL into any process (T1218.013); $switch at 0x25930, $name at 0x31180
 
- • LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
+ LOW         notepad.exe  score 5  ·  PE executable  ·  entropy 6.48
      └─ +5   Debugger detection checks — IsDebuggerPresent, OutputDebugString
 
- ✖ MALICIOUS   update.ps1  score 95  ·  text  ·  entropy 5.06
+ MALICIOUS   update.ps1  score 95  ·  text  ·  entropy 5.06
      ├─ +30  PowerShell download-and-execute pattern — DownloadString, Net.WebClient
      ├─ +5   URL that points straight at an IP address — https?://(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?/
      └─ +60  YARA rule PowerShell_Download_Cradle — PowerShell that downloads code and runs it in memory; $dl1 at 0x1f, $run2 at 0x0
@@ -173,6 +179,9 @@ The real `yara64` 4.6 gives the same three matches at the same offsets on these 
 * **Terminal safety.** Text that comes from a sample, a file name or a rule (paths, section names, rule descriptions,
   IOCs, limits) is printed with control, bidi and zero-width characters escaped (`\x1b`, `\u202e`), so a file cannot
   move the cursor, hide a line, retitle the terminal or reverse a name. JSON output escapes them as JSON does.
+  Escaping goes by Unicode category: every control, format (bidi, zero-width, tag characters), line or paragraph
+  separator, lone surrogate and code point unassigned in the running Python's Unicode; private-use characters are
+  not escaped.
 * **Bounded work per file:**
 
   | What | Bound |
